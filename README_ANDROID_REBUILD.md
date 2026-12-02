@@ -24,6 +24,44 @@ This uses a phone RGB camera, not a depth camera. Hand-over-marker detection and
 - `assets/audio/1.wav` – the audio played while the smoke covers the screen
   (not added yet; until it exists the smoke holds silently for 3 seconds)
 
+### The wish worlds
+
+The disco is drawn entirely in OpenGL fragment shaders. The mall is your 3D model
+(`assets/models/mall.glb`) drawn over a shader backdrop:
+
+- **Disco (cool wish):** a beat-lit dance floor, sweeping coloured spotlight
+  beams and mirror-ball sparkles.
+- **Mall (rich wish):** your `mall.glb` model in its own colours, under
+  neutral white light with a slow look-around, over an evening glow with
+  colourful shop lights and sparkles.
+  In the mall, hold **Shift** and use W/A/S/D/Q/E to move the view, the arrows to
+  look around and `[` / `]` to zoom; **Shift+P** saves it to `assets/models/mall.cam`.
+- **Entering a world:** a white flash, then a glowing ring opens the scene
+  with warp streaks, the lights switch on one by one and the title bounces in.
+  Then **snap to start** the game (it shows "GO!").
+- **Your hand:** a glowing hand is drawn from the tracked landmarks, so it is
+  always visible in the scene; the real hand from the camera is laid on top
+  when its mask is available.
+- **Money:** stylised Egyptian pound notes (10, 20, 50, 100, 200) drawn by the
+  money shader: a mosque and Western numerals on the front, pyramids and
+  Arabic-Indic numerals on the back. They flip as they fall, showing both sides.
+  The score adds up each note's value in EGP.
+
+### Files you add
+
+| What | Where |
+|---|---|
+| Mall model | `assets/models/mall.glb` |
+| Smoke audio | `assets/audio/1.wav` |
+| Rich wish audio | `assets/audio/wish_rich.wav` (`wish rich.wav` also accepted) |
+| Optional money pictures | `assets/textures/money/*.png`, which replace the drawn notes |
+
+Audio must be WAV (PCM or float, any sample rate).
+
+**Quick testing:** `TWGW_START=rich ./build/model_viewer` (or `cool`) opens a
+wish world directly without the phone. `TWGW_SCREENSHOT=shot.png` saves a frame
+after `TWGW_SCREENSHOT_AFTER` seconds (default 3) and quits.
+
 ## 2. Android phone setup
 
 1. Install **IP Webcam** on Android.
@@ -120,8 +158,8 @@ runs on the laptop itself.
 3. **Choose a wish.** When the smoke clears, two boxes appear:
    1. I want to be cool, 2. I want to be rich. Rest your hand on one until
    its bar fills (about 1 second). (`1` / `2` = test choice.)
-4. Rich: touch the flying money with the index fingertip or nearby hand area. Collect 12 to complete the mission.
-5. Cool: hold one, then two, then three fingers extended, in order. Each gesture must remain steady briefly before it advances.
+4. Rich (mall): after the intro, snap to start. Egyptian pound notes fall from the top; touch them with any part of your hand to catch them. Every bill that reaches the bottom costs one of 3 hearts. Catch 15 to win; at 0 hearts snap (or press `Enter`) to try again.
+5. Cool (disco): after the intro, snap to start, then hold one, then two, then three fingers extended, in order. Each gesture must remain steady briefly before it advances.
 6. Press `Enter` after mission completion to start again from the snap. Press `D` at any time to show landmarks, fingertip, confidence, detected gesture, marker corners, cover %, mic level, and collection status.
 
 ## Network protocol (Python and C++ must match)

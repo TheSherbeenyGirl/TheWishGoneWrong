@@ -60,6 +60,8 @@
 #include <thread>
 #include <vector>
 #include <unordered_map>
+#include <filesystem>
+#include <random>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb/stb_image.h>
@@ -1031,15 +1033,29 @@ struct Mesh {
     int alphaMode=0;          // 0 opaque, 1 mask, 2 blend
     float alphaCutoff=0.5f;
 };
-std::vector<Mesh> meshes;
+// A loaded glTF/FBX/OBJ model: its meshes plus its bounding box.
+struct Model {
+    std::vector<Mesh> meshes;
+    glm::vec3 lo{0.0f}, hi{0.0f}, center{0.0f};
+    float scale=1.0f;          // 1.15 / largest side (lamp normalisation)
+    std::string path;
+    bool loaded() const { return !meshes.empty(); }
+};
+Model lampModel, mallModel;   // mallModel: assets/models/mall.glb, the rich wish world
+// The lamp code predates Model; these names refer to the lamp.
+std::vector<Mesh>& meshes=lampModel.meshes;
+glm::vec3& modelCenter=lampModel.center;
+glm::vec3& modelLo=lampModel.lo;
+glm::vec3& modelHi=lampModel.hi;
+float& modelScale=lampModel.scale;
 std::vector<GLuint> ownedMaterialTextures;
 std::unordered_map<std::string,GLuint> textureCache;
-glm::vec3 modelCenter(0.0f), modelLo(0.0f), modelHi(0.0f);
-float modelScale=1.0f;
+std::string gTextureBaseDir;   // folder of the model being loaded (external textures)
+std::string gTextureModel;     // file of the model being loaded: embedded names like *0 repeat between models
 float gMaxAniso=0.0f;
 
 GLuint uploadEmbeddedTexture(const aiScene* scene, const aiString& path, bool srgb){
-    const std::string key=std::string(path.C_Str())+(srgb?"#srgb":"#linear");
+    const std::string key=gTextureModel+"|"+path.C_Str()+(srgb?"#srgb":"#linear");
     auto cached=textureCache.find(key);
     if(cached!=textureCache.end()) return cached->second;
     const aiTexture* embedded=scene->GetEmbeddedTexture(path.C_Str());
@@ -1059,7 +1075,10 @@ GLuint uploadEmbeddedTexture(const aiScene* scene, const aiString& path, bool sr
             raw[i*4+3]=embedded->pcData[i].a;
         }
     }else{
-        decoded=stbi_load(path.C_Str(),&w,&h,&channels,4);
+        std::string file=path.C_Str();
+        std::replace(file.begin(),file.end(),'\\','/');
+        decoded=stbi_load((gTextureBaseDir+file).c_str(),&w,&h,&channels,4);
+        if(!decoded) decoded=stbi_load(file.c_str(),&w,&h,&channels,4);
     }
     const unsigned char* pixels=decoded?decoded:(!raw.empty()?raw.data():nullptr);
     if(!pixels || w<=0 || h<=0){
@@ -1088,13 +1107,18 @@ GLuint getMaterialTexture(const aiScene* scene, aiMaterial* mat, aiTextureType t
     return uploadEmbeddedTexture(scene,path,srgb);
 }
 
-bool loadLamp(){
+bool loadModel(const std::string& path,Model& out){
+    out=Model{}; out.path=path;
+    const size_t slash=path.find_last_of('/');
+    gTextureBaseDir=slash==std::string::npos?std::string():path.substr(0,slash+1);
+    gTextureModel=path;
+    std::vector<Mesh>& meshes=out.meshes;
     Assimp::Importer importer;
-    const aiScene* scene=importer.ReadFile(LAMP_PATH,
+    const aiScene* scene=importer.ReadFile(path,
         aiProcess_Triangulate|aiProcess_GenSmoothNormals|aiProcess_CalcTangentSpace|
         aiProcess_JoinIdenticalVertices|aiProcess_PreTransformVertices);
     if(!scene || !scene->mRootNode){
-        std::cerr<<"Could not load "<<LAMP_PATH<<": "<<importer.GetErrorString()<<"\n";
+        std::cerr<<"Could not load "<<path<<": "<<importer.GetErrorString()<<"\n";
         return false;
     }
     glm::vec3 lo(1e9f),hi(-1e9f);
@@ -1177,7 +1201,7 @@ bool loadLamp(){
         glEnableVertexAttribArray(3); glVertexAttribPointer(3,3,GL_FLOAT,GL_FALSE,stride,(void*)(8*sizeof(float)));
         glEnableVertexAttribArray(4); glVertexAttribPointer(4,3,GL_FLOAT,GL_FALSE,stride,(void*)(11*sizeof(float)));
         mesh.count=static_cast<GLsizei>(v.size()/14); meshes.push_back(mesh);
-        std::cout<<"Mesh material: base="<<(mesh.hasBaseColor?"YES":"NO")
+        if(meshes.size()<=8) std::cout<<"Mesh material: base="<<(mesh.hasBaseColor?"YES":"NO")
                  <<" MR="<<(mesh.hasMetallicRoughness?"YES":"NO")
                  <<" normal="<<(mesh.hasNormal?"YES":"NO")
                  <<" occlusion="<<(mesh.hasOcclusion?(mesh.occlusionInMR?"YES(in MR)":"YES"):"NO")
@@ -1185,14 +1209,25 @@ bool loadLamp(){
                  <<" alphaMode="<<mesh.alphaMode
                  <<" metallic="<<mesh.metallicFactor<<" roughness="<<mesh.roughnessFactor<<"\n";
     }
-    modelLo=lo; modelHi=hi;
-    modelCenter=(lo+hi)*0.5f;
+    out.lo=lo; out.hi=hi;
+    out.center=(lo+hi)*0.5f;
     const float extent=std::max({hi.x-lo.x,hi.y-lo.y,hi.z-lo.z});
-    modelScale=extent>0.0001f?1.15f/extent:1.0f;
-    std::cout<<"Loaded original textured lamp: "<<meshes.size()<<" mesh(es), normalized scale "<<modelScale<<"\n";
+    out.scale=extent>0.0001f?1.15f/extent:1.0f;
+    std::cout<<"Loaded "<<path<<": "<<meshes.size()<<" mesh(es), size "
+             <<hi.x-lo.x<<" x "<<hi.y-lo.y<<" x "<<hi.z-lo.z<<"\n";
+    gTextureBaseDir.clear(); gTextureModel.clear();
     return !meshes.empty();
 }
-
+bool loadLamp(){ return loadModel(LAMP_PATH,lampModel); }
+// Finds assets/models/<name>.glb (or .gltf/.fbx/.obj/.dae) and loads it.
+bool loadSceneModel(const std::string& name,Model& out){
+    for(const char* ext:{".glb",".gltf",".fbx",".obj",".dae"}){
+        const std::string path="assets/models/"+name+ext;
+        if(std::ifstream(path).good()) return loadModel(path,out);
+    }
+    std::cerr<<"Scene model not added yet: assets/models/"<<name<<".glb (using the gold backdrop only)\n";
+    return false;
+}
 // ------------------------------------------------------------- IBL / shadow ---
 struct IBL { GLuint env=0, irradiance=0, prefilter=0, brdf=0; } ibl;
 GLuint shadowFbo=0, shadowTex=0;
@@ -1441,9 +1476,14 @@ void drawCenteredText(const std::string& text,float centerX,float y,float s,glm:
 
 // Story audio clips. Drop the files into assets/audio/ as 16/24/32-bit PCM or
 // float WAV; any sample rate and mono or stereo are accepted.
-//   1.wav  plays while the smoke covers the whole screen.
-enum class SoundCue : size_t { Narration1=0 };
-constexpr std::array<const char*,1> SOUND_PATHS={ "assets/audio/1.wav" };
+//   1.wav          plays while the smoke covers the whole screen.
+//   wish_rich.wav  plays when the rich (mall) scene starts.
+// Each cue accepts a few spellings of its file name.
+enum class SoundCue : size_t { Narration1=0, WishRich=1 };
+const std::array<std::vector<std::string>,2> SOUND_PATHS={{
+    {"assets/audio/1.wav"},
+    {"assets/audio/wish_rich.wav","assets/audio/wish rich.wav","assets/audio/wishrich.wav","assets/audio/wish-rich.wav"},
+}};
 struct AudioClip { std::vector<int16_t> stereo44100; };
 
 class AsyncAudioPlayer {
@@ -1451,11 +1491,11 @@ public:
     ~AsyncAudioPlayer(){ stop(); }
     void loadAssets(){
         for(size_t i=0;i<SOUND_PATHS.size();++i){
-            if(!loadWav(SOUND_PATHS[i],clips[i])){
-                std::ifstream probe(SOUND_PATHS[i],std::ios::binary);
-                if(!probe) std::cerr<<"Audio not added yet: "<<SOUND_PATHS[i]<<" (the scene will use a silent pause)\n";
-                else std::cerr<<"Audio asset unsupported or unreadable: "<<SOUND_PATHS[i]<<" (use a PCM WAV)\n";
-            }else ready[i]=true;
+            std::string found;
+            for(const auto& candidate:SOUND_PATHS[i]) if(std::ifstream(candidate).good()){ found=candidate; break; }
+            if(found.empty()) std::cerr<<"Audio not added yet: "<<SOUND_PATHS[i].front()<<" (that moment stays silent)\n";
+            else if(!loadWav(found,clips[i])) std::cerr<<"Audio asset unsupported or unreadable: "<<found<<" (use a PCM WAV)\n";
+            else { ready[i]=true; std::cout<<"Loaded audio "<<found<<"\n"; }
         }
         anyReady=std::any_of(ready.begin(),ready.end(),[](bool r){ return r; });
     }
@@ -1557,8 +1597,8 @@ private:
         }
         snd_pcm_drop(pcm); snd_pcm_close(pcm);
     }
-    std::array<AudioClip,SOUND_PATHS.size()> clips;
-    std::array<bool,SOUND_PATHS.size()> ready{};
+    std::array<AudioClip,2> clips;
+    std::array<bool,2> ready{};
     bool anyReady=false,stopping=false;
     std::mutex mutex;
     std::condition_variable wake;
@@ -1634,7 +1674,8 @@ private:
 // ------------------------------------------------------------ game state ---
 enum class MissionId { TheRichLife, TheCoolLife };
 // WaitSnap -> Lamp -> Smoke -> Choices -> TheCoolLife / TheRichLife
-enum class Stage { WaitSnap, Lamp, Smoke, Choices, TheRichLife, TheCoolLife, MissionComplete };
+// RichGameOver: all hearts lost in the rich wish.
+enum class Stage { WaitSnap, Lamp, Smoke, Choices, TheRichLife, TheCoolLife, MissionComplete, RichGameOver };
 Stage stage=Stage::WaitSnap;
 MissionId chosenMission=MissionId::TheRichLife;
 OneEuroFilter handXFilters[2],handYFilters[2];
@@ -1644,11 +1685,13 @@ auto stageStart=std::chrono::steady_clock::now();
 glm::vec2 lampScreen(.5f,.55f);
 glm::vec3 lampPos(0.0f);
 float lampAngle=0.0f,lampScale=1.0f;
-struct MoneyObject { glm::vec2 uv; glm::vec2 velocity; float phase=0.0f,size=0.075f; bool alive=true; };
-struct CollectBurst { glm::vec2 uv; float age=0.0f; };
-std::vector<MoneyObject> moneyObjects;
-std::vector<CollectBurst> collectBursts;
-int moneyScore=0, danceStep=0, stableFingerCount=0;
+int danceStep=0, stableFingerCount=0;
+auto sceneStart=std::chrono::steady_clock::now();   // when the current wish world began
+bool sceneGameStarted=false;                          // set by the start snap after the intro
+std::chrono::steady_clock::time_point sceneGoAt{};    // when "GO!" was shown
+// Last tracked hand, so the glowing hand fades out instead of vanishing.
+std::array<glm::vec3,21> lastHandLandmarks{};
+std::chrono::steady_clock::time_point lastHandSeenAt{};
 float spawnAccumulator=0.0f, handSpeed=0.0f;
 std::chrono::steady_clock::time_point stableGestureSince{};
 std::chrono::steady_clock::time_point gestureFeedbackUntil{};
@@ -1820,49 +1863,840 @@ void drawPrompt(const std::string& text,float pulseTime){
     drawCenteredText(text,0.0f,-.75f,s,glm::vec4(1,.92f,.62f,glow));
     glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
 }
-void drawMissionPlaceholder(MissionId mission,float time){
+// ============================================================ wish scenes ===
+// After a wish is chosen the camera feed is replaced by a world drawn entirely
+// in fragment shaders: a disco (cool wish) or a shopping mall (rich wish).
+// Only the player's hand is cut out of the camera image and drawn into it.
+//
+// Rich wish: Egyptian pound notes fall from the top; catch them with your
+// hand. Each note that reaches the bottom costs one of 3 hearts. Optional:
+// pictures in assets/textures/money/ (.png/.jpg) replace the drawn notes.
+
+constexpr int RICH_HEARTS=3;
+constexpr int RICH_GOAL=15;
+
+// Full-screen backdrop: the whole wish world, drawn per pixel.
+//   mode 0  disco: dark room with a beat-lit dance floor
+//   mode 1  mall: a cool evening glow with soft, colourful out-of-focus shop lights
+// introTime (seconds since the wish began) switches the lights on one by one.
+const char* sceneBackdropFS = R"(
+#version 460 core
+in vec2 Tex; out vec4 Frag;
+uniform float time, aspect, introTime; uniform int mode;
+float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+vec3 hue(float h){ return 0.5+0.5*cos(6.2831*(h+vec3(0.0,0.33,0.67))); }
+float noise(vec2 p){
+    vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+    return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
+}
+float fbm(vec2 p){ float v=0.0,a=0.5; for(int i=0;i<4;i++){ v+=a*noise(p); p*=2.03; a*=0.5; } return v; }
+
+// Mall palette: fresh shop-light colours (teal, coral, lavender, mint, sky, pink).
+vec3 shopColor(float h){
+    vec3 c[6]=vec3[](vec3(0.20,0.80,0.82),vec3(1.00,0.48,0.45),vec3(0.66,0.56,1.00),
+                     vec3(0.45,0.90,0.60),vec3(0.40,0.66,1.00),vec3(1.00,0.58,0.82));
+    return c[int(h*6.0)%6];
+}
+void main(){
+    vec2 uv=vec2(Tex.x,1.0-Tex.y);
+    vec3 col;
+    if(mode==0){
+        col=mix(vec3(0.02,0.0,0.05),vec3(0.09,0.02,0.16),uv.y);
+        float horizon=0.42;
+        if(uv.y<horizon){
+            float z=0.16/max(horizon-uv.y,0.002);
+            vec2 fp=vec2((uv.x-0.5)*aspect*z*2.0,z)*1.3;
+            vec2 cell=floor(fp), f=fract(fp);
+            float h=hash(cell+floor(time*2.0)*17.0);
+            h*=step(hash(cell*1.7)*1.4+0.5,introTime);   // tiles light up during the intro
+            float edge=smoothstep(0.0,0.07,min(min(f.x,f.y),min(1.0-f.x,1.0-f.y)));
+            vec3 tile=hue(h)*(0.15+1.1*step(0.5,h))*edge;
+            col=mix(col,tile,exp(-z*0.10)*smoothstep(9.0,3.5,z));
+        }
+    }else{
+        col=mix(vec3(0.26,0.30,0.44),vec3(0.06,0.06,0.16),uv.y);      // cool evening glow
+        for(int i=0;i<20;i++){                                         // out-of-focus shop lights
+            vec2 c=vec2(hash(vec2(i,1.0)),0.35+0.62*hash(vec2(i,2.0)));
+            c.x+=0.015*sin(time*0.3+float(i));
+            float r=0.025+0.05*hash(vec2(i,3.0));
+            float on=smoothstep(0.3+float(i)*0.07,0.6+float(i)*0.07,introTime);   // lights switch on in turn
+            float b=smoothstep(r,r*0.6,length((uv-c)*vec2(aspect,1.0)));
+            col+=b*shopColor(hash(vec2(i,5.0)))*0.30*on;
+        }
+    }
+    Frag=vec4(col,1.0);
+}
+)";
+
+// Additive light layer over the world (beams, sparkles, daylight, dust).
+const char* sceneLightsFS = R"(
+#version 460 core
+in vec2 Tex; out vec4 Frag;
+uniform float time, aspect, intensity, introTime; uniform int mode;
+float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+vec3 hue(float h){ return 0.5+0.5*cos(6.2831*(h+vec3(0.0,0.33,0.67))); }
+void main(){
+    vec2 uv=vec2(Tex.x,1.0-Tex.y), p=vec2(uv.x*aspect,uv.y);
+    vec3 col=vec3(0.0);
+    if(mode==0){
+        float beat=0.7+0.3*pow(max(0.0,sin(time*6.2831*1.0)),6.0);
+        for(int i=0;i<6;i++){                       // sweeping spotlight beams
+            float fi=float(i);
+            vec2 o=vec2((0.08+0.168*fi)*aspect,1.04);
+            float a=-1.5708+0.7*sin(time*(0.45+0.11*fi)+fi*1.9);
+            vec2 dir=vec2(cos(a),sin(a)), d=p-o;
+            float along=dot(d,dir);
+            if(along<=0.0) continue;
+            float across=abs(d.x*dir.y-d.y*dir.x);
+            float width=0.012+along*0.11;
+            float on=smoothstep(0.7+fi*0.18,0.8+fi*0.18,introTime);   // beams switch on in turn
+            col+=hue(fi*0.17+time*0.05)*exp(-pow(across/width,2.0)*2.0)*exp(-along*0.8)*0.5*beat*on;
+        }
+        vec2 g=p*28.0, id=floor(g), f=fract(g)-0.5;  // mirror-ball sparkles
+        float h=hash(id);
+        float tw=pow(max(0.0,sin(time*3.0+h*40.0)),24.0)*step(0.8,h);
+        col+=tw*smoothstep(0.28,0.0,length(f))*hue(h)*1.3*smoothstep(1.8,2.3,introTime);
+    }else{
+        vec2 d=p-vec2(0.22*aspect,1.3);              // sun rays
+        float ang=atan(d.x,-d.y);
+        float rays=(0.5+0.5*sin(ang*23.0+sin(time*0.3)*2.0))*(0.5+0.5*sin(ang*9.0-time*0.2));
+        col+=vec3(0.85,0.92,1.0)*rays*exp(-length(d)*1.0)*0.22*smoothstep(1.2,2.2,introTime);   // cool daylight
+        vec2 g=(p+vec2(0.0,time*0.035))*22.0, id=floor(g), f=fract(g)-0.5;   // gold dust
+        float h=hash(id);
+        col+=hue(h*7.0)*(0.5+0.5*sin(time*2.0+h*30.0))*step(0.9,h)*smoothstep(0.13,0.0,length(f))*0.6;   // colourful sparkles
+    }
+    Frag=vec4(col*intensity,1.0);
+}
+)";
+
+// The player's hand, cut out of the camera image with a soft glowing rim.
+const char* handCutoutFS = R"(
+#version 460 core
+in vec2 Tex; out vec4 Frag;
+uniform sampler2D cameraTex, handMaskTex;
+uniform vec2 texel; uniform vec3 rimColor; uniform float opacity;
+void main(){
+    // 7x7 taps spread wide: grows the mask a little past the landmark
+    // silhouette so the whole real hand comes through, with a soft edge.
+    float cov=0.0;
+    for(int y=-3;y<=3;y++) for(int x=-3;x<=3;x++)
+        cov+=step(0.25,texture(handMaskTex,Tex+vec2(x,y)*texel*2.4).r);
+    cov/=49.0;
+    if(cov<0.02) discard;
+    float rim=clamp(cov*(1.0-cov)*4.0,0.0,1.0);
+    vec3 cam=texture(cameraTex,Tex).rgb;
+    cam=mix(cam,cam*1.15+0.04,0.5);                 // lift the hand so it reads in dark scenes
+    vec3 col=mix(cam,rimColor,rim*0.8);
+    Frag=vec4(col,max(smoothstep(0.10,0.45,cov),rim)*opacity);
+}
+)";
+
+// Glowing "magic" hand drawn straight from the 21 tracked landmarks: rounded
+// bones plus a palm, a translucent fill and a bright aura. It needs no camera
+// mask, so the hand stays visible in the scene even when the cut-out drops out.
+const char* glowHandFS = R"(
+#version 460 core
+in vec2 Tex; out vec4 Frag;
+uniform vec2 pts[21];            // landmarks in screen uv (y down)
+uniform float aspect, time, opacity; uniform vec3 glowColor;
+float segment(vec2 p,vec2 a,vec2 b){
+    vec2 pa=p-a, ba=b-a;
+    return length(pa-ba*clamp(dot(pa,ba)/max(dot(ba,ba),1e-6),0.0,1.0));
+}
+void main(){
+    vec2 p=vec2(Tex.x*aspect,Tex.y);
+    vec2 P[21];
+    for(int i=0;i<21;i++) P[i]=vec2(pts[i].x*aspect,pts[i].y);
+    float palm=max(length(P[5]-P[17]),0.02);
+    float r=palm*0.16;                                   // finger thickness
+    const int A[21]=int[](0,1,2,3,0,5,6,7,5,9,10,11,9,13,14,15,13,17,18,19,0);
+    const int B[21]=int[](1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,17);
+    float d=1e3;
+    for(int i=0;i<21;i++){
+        float taper=(B[i]%4==0)?0.8:1.0;                 // thinner towards the fingertips
+        d=min(d,segment(p,P[A[i]],P[B[i]])-r*taper);
+    }
+    // Palm: distance to the polygon 0-1-5-9-13-17.
+    const int PALM[6]=int[](0,1,5,9,13,17);
+    vec2 c=(P[0]+P[5]+P[9]+P[13]+P[17])/5.0;
+    float inside=1.0;
+    for(int i=0;i<6;i++){
+        vec2 a=P[PALM[i]], b=P[PALM[(i+1)%6]];
+        vec2 e=b-a, n=normalize(vec2(e.y,-e.x));
+        if(dot(n,c-a)<0.0) n=-n;
+        if(dot(n,p-a)<0.0) inside=0.0;
+        d=min(d,segment(p,a,b)-r*0.6);
+    }
+    if(inside>0.5) d=min(d,-r);
+    float fill=smoothstep(0.004,-0.004,d);
+    float aura=exp(-max(d,0.0)/(palm*0.22))*(1.0-fill);
+    float shimmer=0.75+0.25*sin(time*6.0+(p.x+p.y)*40.0);
+    float tips=0.0;
+    for(int i=4;i<=20;i+=4) tips+=exp(-pow(length(p-P[i])/(r*1.6),2.0));
+    vec3 col=glowColor*(fill*0.55*shimmer+aura*0.9+tips*0.8)+vec3(1.0)*tips*0.35;
+    float a=clamp(fill*0.45+aura*0.75+tips*0.6,0.0,1.0)*opacity;
+    if(a<0.01) discard;
+    Frag=vec4(col,a);
+}
+)";
+
+// Entering a wish world: a white flash, then a glowing ring opens the world
+// from the centre while warp streaks rush outward.
+const char* sceneIntroFS = R"(
+#version 460 core
+in vec2 Tex; out vec4 Frag;
+uniform float t, aspect; uniform vec3 tint;
+float hash(float n){ return fract(sin(n)*43758.5453); }
+void main(){
+    vec2 p=(Tex-0.5)*vec2(aspect,1.0);
+    float d=length(p), ang=atan(p.y,p.x);
+    float k=clamp(t/1.5,0.0,1.0);
+    float radius=(1.0-pow(1.0-k,3.0))*(0.5*length(vec2(aspect,1.0))+0.15);
+    float outside=smoothstep(radius-0.02,radius+0.02,d);
+    float ring=exp(-pow((d-radius)/0.025,2.0))*(1.0-k*0.6);
+    float seg=floor(ang*30.0);                        // warp streaks
+    float streak=step(0.75,hash(seg))*smoothstep(0.0,0.6,d)*pow(fract(d*1.6-t*2.5+hash(seg+3.0)),6.0)*(1.0-k);
+    vec3 veil=tint*0.12;
+    vec3 col=veil*outside+tint*ring*2.0+vec3(1.0)*streak*0.8;
+    float a=max(max(outside*(1.0-k*0.3),ring),streak*0.8);
+    float flash=exp(-t*7.0);                          // white flash at the start
+    col=mix(col,vec3(1.0),flash); a=max(a,flash);
+    Frag=vec4(col,clamp(a,0.0,1.0));
+}
+)";
+
+// Hearts (shape 0) and sparkles (shape 1) on a unit quad.
+const char* spriteVS = R"(
+#version 460 core
+layout(location=0) in vec2 p;
+uniform vec2 offset, size;
+out vec2 UV;
+void main(){ UV=p; gl_Position=vec4(p*size+offset,0.0,1.0); }
+)";
+const char* spriteFS = R"(
+#version 460 core
+in vec2 UV; out vec4 Frag;
+uniform int shape; uniform vec4 color; uniform float fill;
+float dot2(vec2 v){ return dot(v,v); }
+float sdHeart(vec2 p){
+    p.x=abs(p.x);
+    if(p.y+p.x>1.0) return sqrt(dot2(p-vec2(0.25,0.75)))-sqrt(2.0)/4.0;
+    return sqrt(min(dot2(p-vec2(0.0,1.0)),dot2(p-0.5*max(p.x+p.y,0.0))))*sign(p.x-p.y);
+}
+void main(){
+    if(shape==0){
+        vec2 p=vec2((UV.x-0.5)*1.5,UV.y*1.4-0.22);
+        float d=sdHeart(p), aa=fwidth(d)*1.2;
+        float inside=1.0-smoothstep(-aa,aa,d);
+        float outline=1.0-smoothstep(0.0,aa*1.5,abs(d)-0.03);
+        vec3 full=mix(vec3(0.70,0.02,0.10),vec3(1.0,0.32,0.42),UV.y);
+        full+=vec3(0.7)*smoothstep(0.13,0.0,length(p-vec2(-0.22,0.70)));
+        vec3 c=mix(vec3(0.16,0.14,0.18),full,fill);
+        vec3 col=mix(c,vec3(1.0),outline*(1.0-inside*0.6));
+        Frag=vec4(col,max(inside*(0.45+0.55*fill),outline)*color.a);
+    }else{
+        vec2 p=UV*2.0-1.0; float r=length(p);
+        float star=max(0.0,1.0-abs(p.x)*9.0)*max(0.0,1.0-abs(p.y))+max(0.0,1.0-abs(p.y)*9.0)*max(0.0,1.0-abs(p.x));
+        float a=clamp(star+exp(-r*r*7.0)*0.7,0.0,1.0)*(1.0-smoothstep(0.85,1.0,r));
+        Frag=vec4(color.rgb,a*color.a);
+    }
+}
+)";
+
+// Full-screen tint toward the edges (red flash when a bill is missed).
+const char* vignetteFS = R"(
+#version 460 core
+in vec2 Tex; out vec4 Frag;
+uniform vec4 color;
+void main(){
+    float v=smoothstep(0.22,0.75,length((Tex-0.5)*vec2(1.25,1.0)));
+    Frag=vec4(color.rgb,v*color.a);
+}
+)";
+
+// Falling money: one instanced quad per note. It spins and flips about its
+// vertical axis like paper fluttering down; the flip also shades it and shows
+// the back of the note.
+const char* moneyVS = R"(
+#version 460 core
+layout(location=0) in vec2 corner;          // -1..1
+layout(location=1) in vec4 centerHalf;      // centre (NDC), half width, half height
+layout(location=2) in vec4 motion;          // spin, flip angle, alpha, note type
+uniform float aspect; uniform vec2 shadowOffset;
+out vec2 UV; out float Shade; out float Alpha; flat out int NoteType;
+void main(){
+    NoteType=int(motion.w+0.5);
+    float f=cos(motion.y);
+    float fx=sign(f+1e-4)*max(abs(f),0.14);
+    vec2 local=corner*centerHalf.zw;
+    local.x*=fx;
+    local.y*=1.0+0.10*corner.x*sin(motion.y);   // fake perspective while turning
+    float c=cos(motion.x), s=sin(motion.x);
+    vec2 r=vec2(c*local.x-s*local.y,s*local.x+c*local.y);
+    gl_Position=vec4(centerHalf.xy+vec2(r.x/aspect,r.y)+shadowOffset,0.0,1.0);
+    // On the back side the quad is mirrored; mirror the picture back so it reads.
+    UV=vec2((fx<0.0?-corner.x:corner.x)*0.5+0.5,0.5-corner.y*0.5);
+    Shade=f; Alpha=motion.z;
+}
+)";
+const char* moneyFS = R"(
+#version 460 core
+in vec2 UV; in float Shade; in float Alpha; flat in int NoteType; out vec4 Frag;
+uniform sampler2D moneyTex; uniform bool useTexture, shadowPass;
+const float NOTE_ASPECT=2.2;
+
+// 5x7 bitmap font, one uint per row (bit 4 = left column).
+// 0-9 Western digits, 10 ٠  11 ١  12 ٢  13 ٥ (Arabic-Indic), 14 E  15 G  16 P
+const uint FONT[17*7]=uint[](
+    14u,17u,19u,21u,25u,17u,14u,   4u,12u,4u,4u,4u,4u,14u,   14u,17u,1u,2u,4u,8u,31u,
+    30u,1u,1u,14u,1u,1u,30u,       2u,6u,10u,18u,31u,2u,2u,  31u,16u,16u,30u,1u,1u,30u,
+    14u,16u,16u,30u,17u,17u,14u,   31u,1u,2u,4u,8u,8u,8u,    14u,17u,17u,14u,17u,17u,14u,
+    14u,17u,17u,15u,1u,1u,14u,
+    0u,0u,4u,10u,4u,0u,0u,         4u,4u,4u,4u,4u,4u,4u,     17u,18u,28u,16u,16u,16u,16u,
+    0u,14u,17u,17u,17u,14u,0u,
+    31u,16u,16u,30u,16u,16u,31u,   15u,16u,16u,23u,17u,17u,15u,  30u,17u,17u,30u,16u,16u,16u);
+float glyph(int g,vec2 p){                 // p: 0..1 inside the cell, y down
+    if(p.x<0.0||p.x>=1.0||p.y<0.0||p.y>=1.0) return 0.0;
+    uint bits=FONT[g*7+int(p.y*7.0)];
+    return float((bits>>uint(4-int(p.x*5.0)))&1u);
+}
+// Draws a number (Western or Arabic-Indic digits) with its top-left at o, height h.
+float number(vec2 q,vec2 o,float h,int value,bool arabic){
+    int digits[3]; int n=0;
+    if(value>=100){ digits[0]=value/100; digits[1]=(value/10)%10; digits[2]=value%10; n=3; }
+    else { digits[0]=value/10; digits[1]=value%10; n=2; }
+    float w=h*5.0/7.0, ink=0.0;
+    for(int i=0;i<n;i++){
+        int d=digits[i];
+        int g=arabic?(d==0?10:d==1?11:d==2?12:13):d;
+        ink=max(ink,glyph(g,(q-o-vec2(float(i)*w*1.25,0.0))/vec2(w,h)));
+    }
+    return ink;
+}
+float word(vec2 q,vec2 o,float h,int a,int b,int c){
+    float w=h*5.0/7.0;
+    return max(max(glyph(a,(q-o)/vec2(w,h)),glyph(b,(q-o-vec2(w*1.25,0))/vec2(w,h))),
+               glyph(c,(q-o-vec2(w*2.5,0))/vec2(w,h)));
+}
+float box(vec2 q,vec2 c,vec2 r){ vec2 d=abs(q-c)-r; return step(max(d.x,d.y),0.0); }
+float tri(vec2 q,vec2 base,float halfW,float hgt){   // upright triangle, y down
+    float y=(base.y-q.y)/hgt;
+    return step(0.0,y)*step(y,1.0)*step(abs(q.x-base.x),halfW*(1.0-y));
+}
+// Mosque: dome, drum and two minarets.
+float mosque(vec2 q,vec2 c,float s){
+    float m=step(length((q-c-vec2(0.0,-0.02*s))/vec2(1.0,1.1)),0.16*s)*step(q.y,c.y);
+    m=max(m,box(q,c+vec2(0.0,0.06*s),vec2(0.22*s,0.06*s)));
+    m=max(m,box(q,c+vec2(0.0,0.11*s),vec2(0.34*s,0.04*s)));
+    for(int i=-1;i<=1;i+=2){
+        vec2 mc=c+vec2(float(i)*0.30*s,-0.04*s);
+        m=max(m,box(q,mc,vec2(0.025*s,0.19*s)));
+        m=max(m,tri(q,mc-vec2(0.0,0.19*s),0.035*s,0.08*s));
+    }
+    m=max(m,box(q,c+vec2(0.0,-0.20*s),vec2(0.006*s,0.04*s)));   // finial
+    return m;
+}
+float pyramids(vec2 q,vec2 base,float s){
+    return max(max(tri(q,base,0.30*s,0.30*s),tri(q,base+vec2(0.36*s,0.0),0.22*s,0.22*s)),
+               tri(q,base+vec2(-0.30*s,0.0),0.16*s,0.16*s));
+}
+void main(){
+    vec4 c;
+    if(useTexture) c=texture(moneyTex,UV);
+    else{
+        // Stylised Egyptian pound notes: 10, 20, 50, 100, 200.
+        const int VALUE[5]=int[](10,20,50,100,200);
+        const vec3 TINT[5]=vec3[](vec3(0.86,0.36,0.34),vec3(0.30,0.62,0.40),vec3(0.80,0.50,0.26),
+                                  vec3(0.28,0.48,0.74),vec3(0.52,0.56,0.28));
+        int type=clamp(NoteType,0,4);
+        vec3 tint=TINT[type];
+        bool back=Shade<0.0;
+        vec2 q=vec2(UV.x*NOTE_ASPECT,UV.y);           // note space, y down, 0..2.2 x 0..1
+        vec3 paper=mix(vec3(0.97,0.95,0.88),tint,0.30);
+        vec3 ink=tint*0.45;
+        // Guilloche: interfering rosette waves.
+        vec2 rc=vec2(back?0.6:1.55,0.5);
+        float r=length(q-rc), a=atan(q.y-rc.y,q.x-rc.x);
+        float lines=abs(sin(r*70.0+sin(a*8.0)*2.5));
+        paper=mix(paper,mix(paper,tint,0.6),smoothstep(0.25,0.0,lines)*0.35);
+        float waves=abs(sin(q.y*55.0+sin(q.x*9.0)*3.0));
+        paper=mix(paper,tint*0.9,smoothstep(0.12,0.0,waves)*0.18);
+        // Frame.
+        float e=min(min(q.x,NOTE_ASPECT-q.x),min(q.y,1.0-q.y));
+        paper=mix(paper,ink,step(e,0.035)*0.85);
+        paper=mix(paper,ink,step(abs(e-0.06),0.006)*0.7);
+        // Watermark oval (left on the front, right on the back).
+        vec2 wc=vec2(back?1.75:0.42,0.5);
+        float oval=length((q-wc)/vec2(0.26,0.34));
+        paper=mix(paper,vec3(0.98,0.97,0.93),smoothstep(1.0,0.9,oval)*0.75);
+        paper=mix(paper,ink,smoothstep(0.03,0.0,abs(oval-1.0))*0.6);
+        // Security thread.
+        paper=mix(paper,vec3(0.35,0.35,0.38),step(abs(q.x-(back?1.38:0.82)),0.012)*step(0.5,fract(q.y*9.0))*0.8);
+        int v=VALUE[type];
+        float digitsW=(v>=100?3.0:2.0)*1.25*5.0/7.0;   // number width per unit of height
+        float txt=0.0, art=0.0;
+        if(!back){
+            art=mosque(q,vec2(1.30,0.50),0.95);
+            txt=max(txt,number(q,vec2(0.12,0.10),0.16,v,false));
+            txt=max(txt,number(q,vec2(NOTE_ASPECT-0.10-0.22*digitsW,0.68),0.22,v,false));
+            txt=max(txt,word(q,vec2(0.12,0.78),0.11,14,15,16));      // "EGP"
+        }else{
+            // Back: pyramids and sun; numerals on the left, clear of the
+            // watermark, which is on the right on this side.
+            art=max(pyramids(q,vec2(1.10,0.80),0.8),step(length(q-vec2(1.28,0.30)),0.06));
+            txt=max(txt,number(q,vec2(0.14,0.12),0.16,v,true));
+            txt=max(txt,number(q,vec2(0.14,0.64),0.22,v,true));
+        }
+        paper=mix(paper,ink*1.15,art*0.75);
+        paper=mix(paper,ink*0.8,txt);
+        c=vec4(paper,1.0);
+    }
+    if(c.a*Alpha<0.02) discard;
+    if(shadowPass){ Frag=vec4(0.0,0.0,0.0,c.a*Alpha*0.35); return; }
+    float light=(0.55+0.45*abs(Shade))*(Shade<0.0?0.85:1.0);
+    float glint=pow(max(0.0,1.0-abs(Shade-0.92)*7.0),2.0)*0.30;
+    Frag=vec4(c.rgb*light+glint,c.a*Alpha);
+}
+)";
+
+GLuint sceneBackdropProgram=0, sceneLightsProgram=0, handCutoutProgram=0,
+       spriteProgram=0, vignetteProgram=0, moneyProgram=0, glowHandProgram=0, sceneIntroProgram=0;
+constexpr float SCENE_INTRO_SECONDS=2.4f;   // ring reveal + lights switching on
+constexpr float SCENE_GO_SECONDS=0.9f;      // "GO!" after the start snap
+GLuint moneyVao=0, moneyQuadVbo=0, moneyInstanceVbo=0;
+struct MoneyTexture { GLuint id=0; float aspect=2.2f; };
+std::vector<MoneyTexture> moneyTextures;
+
+constexpr float SCENE_SIZE=10.0f;   // scene models are scaled so their largest side is this
+// Free-look camera inside a scene model, in the model's normalised space
+// (largest side SCENE_SIZE, floor at y=0, centred on x/z). Saved per scene in
+// assets/models/<name>.cam as "x y z yaw pitch fov" (degrees).
+struct SceneCamera { glm::vec3 pos{0.0f,1.6f,0.0f}; float yaw=0.0f, pitch=-4.0f, fov=60.0f; };
+SceneCamera mallCamera;
+
+glm::mat4 sceneModelMatrix(const Model& m){
+    const glm::vec3 size=m.hi-m.lo;
+    const float extent=std::max({size.x,size.y,size.z,1e-4f});
+    const float s=SCENE_SIZE/extent;
+    return glm::scale(glm::mat4(1.0f),glm::vec3(s))*
+           glm::translate(glm::mat4(1.0f),glm::vec3(-m.center.x,-m.lo.y,-m.center.z));
+}
+SceneCamera defaultSceneCamera(const Model& m){
+    SceneCamera cam;
+    if(m.loaded()){
+        const glm::vec3 size=m.hi-m.lo;
+        const float extent=std::max({size.x,size.y,size.z,1e-4f});
+        cam.pos=glm::vec3(0.0f,std::max(0.2f,size.y*SCENE_SIZE/extent*0.3f),0.0f);
+    }
+    return cam;
+}
+std::string sceneCameraFile(const char* name){ return std::string("assets/models/")+name+".cam"; }
+void loadSceneCamera(const char* name,const Model& m,SceneCamera& cam){
+    cam=defaultSceneCamera(m);
+    std::ifstream in(sceneCameraFile(name));
+    SceneCamera c;
+    if(in>>c.pos.x>>c.pos.y>>c.pos.z>>c.yaw>>c.pitch>>c.fov){ cam=c; std::cout<<"Loaded camera "<<sceneCameraFile(name)<<"\n"; }
+}
+void saveSceneCamera(const char* name,const SceneCamera& c){
+    std::ofstream out(sceneCameraFile(name));
+    out<<c.pos.x<<" "<<c.pos.y<<" "<<c.pos.z<<" "<<c.yaw<<" "<<c.pitch<<" "<<c.fov<<"\n";
+    std::cout<<"Saved "<<sceneCameraFile(name)<<": "<<c.pos.x<<" "<<c.pos.y<<" "<<c.pos.z
+             <<" yaw "<<c.yaw<<" pitch "<<c.pitch<<" fov "<<c.fov<<"\n";
+}
+glm::vec3 sceneCameraForward(const SceneCamera& c,float extraYawDeg){
+    const float y=glm::radians(c.yaw+extraYawDeg), p=glm::radians(c.pitch);
+    return glm::vec3(std::sin(y)*std::cos(p),std::sin(p),-std::cos(y)*std::cos(p));
+}
+
+void loadMoneyTextures(){
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    const std::filesystem::path dir="assets/textures/money";
+    if(std::filesystem::is_directory(dir,ec))
+        for(const auto& e:std::filesystem::directory_iterator(dir,ec)) files.push_back(e.path());
+    if(std::filesystem::is_directory("assets/textures",ec))
+        for(const auto& e:std::filesystem::directory_iterator("assets/textures",ec))
+            if(e.path().filename().string().rfind("money",0)==0&&e.is_regular_file()) files.push_back(e.path());
+    std::sort(files.begin(),files.end());
+    for(const auto& file:files){
+        std::string ext=file.extension().string();
+        std::transform(ext.begin(),ext.end(),ext.begin(),[](unsigned char ch){ return std::tolower(ch); });
+        if(ext!=".png"&&ext!=".jpg"&&ext!=".jpeg") continue;
+        int w=0,h=0,n=0;
+        stbi_uc* pixels=stbi_load(file.string().c_str(),&w,&h,&n,4);
+        if(!pixels){ std::cerr<<"Could not read money picture "<<file<<"\n"; continue; }
+        MoneyTexture t; t.aspect=float(w)/float(std::max(h,1));
+        glGenTextures(1,&t.id); glBindTexture(GL_TEXTURE_2D,t.id);
+        glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_SRGB8_ALPHA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        if(gMaxAniso>1.0f) glTexParameterf(GL_TEXTURE_2D,0x84FE,std::min(8.0f,gMaxAniso));
+        stbi_image_free(pixels);
+        moneyTextures.push_back(t);
+        std::cout<<"Loaded money picture "<<file.string()<<" ("<<w<<"x"<<h<<")\n";
+    }
+    if(moneyTextures.empty()) std::cerr<<"No money pictures in assets/textures/money/ yet (using built-in bills)\n";
+}
+
+void initScenes(){
+    sceneBackdropProgram=makeProgram(backgroundVS,sceneBackdropFS);
+    sceneLightsProgram=makeProgram(backgroundVS,sceneLightsFS);
+    handCutoutProgram=makeProgram(backgroundVS,handCutoutFS);
+    vignetteProgram=makeProgram(backgroundVS,vignetteFS);
+    spriteProgram=makeProgram(spriteVS,spriteFS);
+    moneyProgram=makeProgram(moneyVS,moneyFS);
+    glowHandProgram=makeProgram(backgroundVS,glowHandFS);
+    sceneIntroProgram=makeProgram(backgroundVS,sceneIntroFS);
+    const float quad[]={-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1};
+    glGenVertexArrays(1,&moneyVao); glBindVertexArray(moneyVao);
+    glGenBuffers(1,&moneyQuadVbo); glBindBuffer(GL_ARRAY_BUFFER,moneyQuadVbo);
+    glBufferData(GL_ARRAY_BUFFER,sizeof(quad),quad,GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,2*sizeof(float),(void*)0);
+    glGenBuffers(1,&moneyInstanceVbo); glBindBuffer(GL_ARRAY_BUFFER,moneyInstanceVbo);
+    glBufferData(GL_ARRAY_BUFFER,64*8*sizeof(float),nullptr,GL_STREAM_DRAW);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1,4,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)0); glVertexAttribDivisor(1,1);
+    glEnableVertexAttribArray(2); glVertexAttribPointer(2,4,GL_FLOAT,GL_FALSE,8*sizeof(float),(void*)(4*sizeof(float))); glVertexAttribDivisor(2,1);
+    glBindVertexArray(0);
+}
+
+// Lights for one PBR draw of a scene model.
+struct SceneLights {
+    glm::vec3 keyDir,keyColor,fillDir,fillColor,rimDir,rimColor,envTint;
+    float envIntensity=1.0f, exposure=1.0f;
+};
+void drawSceneModel(const Model& m,const glm::mat4& model,const glm::mat4& view,
+                    const glm::mat4& projection,const glm::vec3& cameraPos,const SceneLights& L){
+    glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE);
+    glUseProgram(modelProgram.id);
+    glUniformMatrix4fv(modelProgram("model"),1,GL_FALSE,glm::value_ptr(model));
+    glUniformMatrix4fv(modelProgram("view"),1,GL_FALSE,glm::value_ptr(view));
+    glUniformMatrix4fv(modelProgram("projection"),1,GL_FALSE,glm::value_ptr(projection));
+    glUniformMatrix4fv(modelProgram("lightVP"),1,GL_FALSE,glm::value_ptr(glm::mat4(1.0f)));
+    glUniform3fv(modelProgram("cameraPos"),1,glm::value_ptr(cameraPos));
+    glUniform3fv(modelProgram("keyDir"),1,glm::value_ptr(L.keyDir));
+    glUniform3fv(modelProgram("fillDir"),1,glm::value_ptr(L.fillDir));
+    glUniform3fv(modelProgram("rimDir"),1,glm::value_ptr(L.rimDir));
+    glUniform3fv(modelProgram("keyColor"),1,glm::value_ptr(L.keyColor));
+    glUniform3fv(modelProgram("fillColor"),1,glm::value_ptr(L.fillColor));
+    glUniform3fv(modelProgram("rimColor"),1,glm::value_ptr(L.rimColor));
+    glUniform1i(modelProgram("shadowsOn"),0);
+    glUniform3fv(modelProgram("envTint"),1,glm::value_ptr(L.envTint));
+    glUniform1f(modelProgram("envIntensity"),L.envIntensity);
+    glUniform1f(modelProgram("exposure"),L.exposure);
+    glUniform1f(modelProgram("prefilterMaxLod"),float(PREF_LEVELS-1));
+    glUniform1f(modelProgram("shadowTexel"),1.0f/float(SHADOW_SIZE));
+    glUniform1f(modelProgram("shadowWorldTexel"),0.01f);
+    const char* samplers[]={"baseColorMap","metallicRoughnessMap","normalMap","occlusionMap","emissiveMap",
+                            "irradianceMap","prefilterMap","brdfLUT","shadowMap"};
+    for(int i=0;i<9;++i) glUniform1i(modelProgram(samplers[i]),i);
+    glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_CUBE_MAP,ibl.irradiance);
+    glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_CUBE_MAP,ibl.prefilter);
+    glActiveTexture(GL_TEXTURE7); glBindTexture(GL_TEXTURE_2D,ibl.brdf);
+    glActiveTexture(GL_TEXTURE8); glBindTexture(GL_TEXTURE_2D,shadowTex);
+    auto bindTex=[](int unit,GLuint tex){ glActiveTexture(GL_TEXTURE0+unit); glBindTexture(GL_TEXTURE_2D,tex); };
+    for(int pass=0;pass<2;++pass){
+        const bool blendPass=pass==1;
+        if(blendPass){ glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA); glDepthMask(GL_FALSE); }
+        for(const Mesh& mesh:m.meshes){
+            if((mesh.alphaMode==2)!=blendPass) continue;
+            bindTex(0,mesh.baseColorTexture); bindTex(1,mesh.metallicRoughnessTexture);
+            bindTex(2,mesh.normalTexture); bindTex(3,mesh.occlusionTexture); bindTex(4,mesh.emissiveTexture);
+            glUniform1i(modelProgram("hasBaseColor"),mesh.hasBaseColor?1:0);
+            glUniform1i(modelProgram("hasMetallicRoughness"),mesh.hasMetallicRoughness?1:0);
+            glUniform1i(modelProgram("hasNormal"),mesh.hasNormal?1:0);
+            glUniform1i(modelProgram("hasOcclusion"),mesh.hasOcclusion?1:0);
+            glUniform1i(modelProgram("hasEmissive"),mesh.hasEmissive?1:0);
+            glUniform1i(modelProgram("occlusionInMR"),mesh.occlusionInMR?1:0);
+            glUniform4fv(modelProgram("baseColorFactor"),1,glm::value_ptr(mesh.baseColorFactor));
+            glUniform3fv(modelProgram("emissiveFactor"),1,glm::value_ptr(mesh.emissiveFactor));
+            glUniform1f(modelProgram("metallicFactor"),mesh.metallicFactor);
+            glUniform1f(modelProgram("roughnessFactor"),mesh.roughnessFactor);
+            glUniform1f(modelProgram("normalScale"),mesh.normalScale);
+            glUniform1f(modelProgram("occlusionStrength"),mesh.occlusionStrength);
+            glUniform1i(modelProgram("alphaMode"),mesh.alphaMode);
+            glUniform1f(modelProgram("alphaCutoff"),mesh.alphaCutoff);
+            glBindVertexArray(mesh.vao); glDrawArrays(GL_TRIANGLES,0,mesh.count);
+        }
+        if(blendPass){ glDepthMask(GL_TRUE); glDisable(GL_BLEND); }
+    }
+    glActiveTexture(GL_TEXTURE0); glBindVertexArray(0);
+}
+// Draws the world of a wish: the shader backdrop, the mall model (rich wish), then the light layer.
+void drawWishWorld(MissionId mission,float time,float introTime,int fbW,int fbH){
+    const bool disco=mission==MissionId::TheCoolLife;
+    const float aspect=float(fbW)/float(std::max(fbH,1));
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(sceneBackdropProgram);
+    glUniform1f(glGetUniformLocation(sceneBackdropProgram,"time"),time);
+    glUniform1f(glGetUniformLocation(sceneBackdropProgram,"aspect"),aspect);
+    glUniform1i(glGetUniformLocation(sceneBackdropProgram,"mode"),disco?0:1);
+    glUniform1f(glGetUniformLocation(sceneBackdropProgram,"introTime"),introTime);
+    glBindVertexArray(bgVao); glDrawArrays(GL_TRIANGLES,0,6);
+    if(!disco&&mallModel.loaded()){
+        // Your mall model, warmly lit, with a slow look-around.
+        const SceneCamera& cam=mallCamera;
+        const float sway=4.0f*std::sin(time*.22f);
+        const glm::vec3 fwd=sceneCameraForward(cam,sway);
+        const glm::mat4 view=glm::lookAt(cam.pos,cam.pos+fwd,glm::vec3(0,1,0));
+        const glm::mat4 proj=glm::perspective(glm::radians(cam.fov),aspect,.03f,300.0f);
+        SceneLights L;
+        // Plain neutral white light, so the model shows its own colours.
+        L.keyDir=glm::normalize(glm::vec3(-.3f,.9f,.3f)); L.keyColor=glm::vec3(2.0f);
+        L.fillDir=glm::normalize(glm::vec3(.7f,.4f,.5f)); L.fillColor=glm::vec3(.6f);
+        L.rimDir=glm::normalize(glm::vec3(.2f,.5f,-.8f)); L.rimColor=glm::vec3(.5f);
+        L.envTint=glm::vec3(1.0f); L.envIntensity=.8f;
+        L.exposure=.70f*std::min(1.0f,introTime/1.2f);   // the mall fades in during the intro
+        glClear(GL_DEPTH_BUFFER_BIT);
+        drawSceneModel(mallModel,sceneModelMatrix(mallModel),view,proj,cam.pos,L);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND); glBlendFunc(GL_ONE,GL_ONE);
+    glUseProgram(sceneLightsProgram);
+    glUniform1f(glGetUniformLocation(sceneLightsProgram,"time"),time);
+    glUniform1f(glGetUniformLocation(sceneLightsProgram,"aspect"),aspect);
+    glUniform1f(glGetUniformLocation(sceneLightsProgram,"intensity"),disco?1.0f:.8f);
+    glUniform1i(glGetUniformLocation(sceneLightsProgram,"mode"),disco?0:1);
+    glUniform1f(glGetUniformLocation(sceneLightsProgram,"introTime"),introTime);
+    glBindVertexArray(bgVao); glDrawArrays(GL_TRIANGLES,0,6);
+    glDisable(GL_BLEND);
+}
+void drawHandCutout(GLuint maskW,GLuint maskH,glm::vec3 rim,float opacity){
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(handCutoutProgram);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,bgTexture);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,handMaskTexture);
+    glUniform1i(glGetUniformLocation(handCutoutProgram,"cameraTex"),0);
+    glUniform1i(glGetUniformLocation(handCutoutProgram,"handMaskTex"),1);
+    glUniform2f(glGetUniformLocation(handCutoutProgram,"texel"),1.0f/float(std::max(maskW,1u)),1.0f/float(std::max(maskH,1u)));
+    glUniform3fv(glGetUniformLocation(handCutoutProgram,"rimColor"),1,glm::value_ptr(rim));
+    glUniform1f(glGetUniformLocation(handCutoutProgram,"opacity"),opacity);
+    glBindVertexArray(bgVao); glDrawArrays(GL_TRIANGLES,0,6);
+    glActiveTexture(GL_TEXTURE0); glDisable(GL_BLEND);
+}
+void drawGlowHand(const std::array<glm::vec3,21>& landmarks,float aspect,float time,float opacity,glm::vec3 color){
+    if(opacity<=0.01f) return;
+    std::array<float,42> pts{};
+    for(int i=0;i<21;++i){ pts[i*2]=landmarks[i].x; pts[i*2+1]=landmarks[i].y; }
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(glowHandProgram);
+    glUniform2fv(glGetUniformLocation(glowHandProgram,"pts"),21,pts.data());
+    glUniform1f(glGetUniformLocation(glowHandProgram,"aspect"),aspect);
+    glUniform1f(glGetUniformLocation(glowHandProgram,"time"),time);
+    glUniform1f(glGetUniformLocation(glowHandProgram,"opacity"),opacity);
+    glUniform3fv(glGetUniformLocation(glowHandProgram,"glowColor"),1,glm::value_ptr(color));
+    glBindVertexArray(bgVao); glDrawArrays(GL_TRIANGLES,0,6);
+    glDisable(GL_BLEND);
+}
+void drawSceneIntro(float t,float aspect,glm::vec3 tint){
+    if(t>=1.8f) return;
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(sceneIntroProgram);
+    glUniform1f(glGetUniformLocation(sceneIntroProgram,"t"),t);
+    glUniform1f(glGetUniformLocation(sceneIntroProgram,"aspect"),aspect);
+    glUniform3fv(glGetUniformLocation(sceneIntroProgram,"tint"),1,glm::value_ptr(tint));
+    glBindVertexArray(bgVao); glDrawArrays(GL_TRIANGLES,0,6);
+    glDisable(GL_BLEND);
+}
+void drawSprite(int shape,float x,float y,float w,float h,glm::vec4 color,float fill=1.0f){
+    glUseProgram(spriteProgram);
+    glUniform2f(glGetUniformLocation(spriteProgram,"offset"),x,y);
+    glUniform2f(glGetUniformLocation(spriteProgram,"size"),w,h);
+    glUniform1i(glGetUniformLocation(spriteProgram,"shape"),shape);
+    glUniform4fv(glGetUniformLocation(spriteProgram,"color"),1,glm::value_ptr(color));
+    glUniform1f(glGetUniformLocation(spriteProgram,"fill"),fill);
+    glBindVertexArray(flatVao); glDrawArrays(GL_TRIANGLE_FAN,0,4);
+}
+void drawVignette(glm::vec4 color){
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(vignetteProgram);
+    glUniform4fv(glGetUniformLocation(vignetteProgram,"color"),1,glm::value_ptr(color));
+    glBindVertexArray(bgVao); glDrawArrays(GL_TRIANGLES,0,6);
+    glDisable(GL_BLEND);
+}
+
+// ---- Rich wish game: catch the falling money -----------------------------
+struct FallingBill {
+    glm::vec2 uv;                // screen position, (0,0) top-left
+    float fallSpeed=.2f, swayAmount=.05f, phase=0.0f, flipSpeed=3.0f, halfHeight=.08f;
+    int texture=-1;              // index into moneyTextures, -1 = drawn Egyptian note
+    int noteType=0;              // 0..4 = 10, 20, 50, 100, 200 pounds
+};
+constexpr std::array<int,5> NOTE_VALUES={10,20,50,100,200};
+struct Sparkle { glm::vec2 uv, velocity; float age=0.0f, life=.6f, size=.05f; glm::vec3 color; };
+std::vector<FallingBill> bills;
+std::vector<Sparkle> sparkles;
+int richScore=0, richPounds=0, richHearts=RICH_HEARTS;
+float billSpawnTimer=0.0f;
+std::chrono::steady_clock::time_point lastMissAt{}, lastCatchAt{};
+std::array<std::chrono::steady_clock::time_point,RICH_HEARTS> heartLostAt{};
+std::mt19937 gameRandom{std::random_device{}()};
+float random01(){ return std::uniform_real_distribution<float>(0.0f,1.0f)(gameRandom); }
+
+void resetRichGame(){
+    bills.clear(); sparkles.clear();
+    richScore=0; richPounds=0; richHearts=RICH_HEARTS; billSpawnTimer=.4f;
+    lastMissAt={}; lastCatchAt={}; heartLostAt={};
+}
+void spawnSparkles(glm::vec2 uv,int count,glm::vec3 color){
+    for(int i=0;i<count;++i){
+        const float a=random01()*6.2831853f, speed=.15f+random01()*.45f;
+        sparkles.push_back({uv,glm::vec2(std::cos(a),std::sin(a))*speed,0.0f,.45f+random01()*.35f,
+                            .03f+random01()*.04f,color});
+    }
+}
+// Reports what happened this frame so the caller can react (stage changes).
+enum class RichEvent { None, Caught, Missed };
+// handPoints: all tracked landmarks (screen uv); empty when no hand is seen.
+std::vector<RichEvent> updateRichGame(float dt,std::chrono::steady_clock::time_point now,
+                                      const std::vector<glm::vec2>& handPoints,float aspect){
+    std::vector<RichEvent> events;
+    dt=std::min(dt,.1f);
+    billSpawnTimer-=dt;
+    if(billSpawnTimer<=0.0f&&richHearts>0){
+        billSpawnTimer=std::max(.55f,1.25f-richScore*.04f)*(.8f+random01()*.4f);
+        FallingBill b;
+        b.uv=glm::vec2(.10f+random01()*.80f,-.12f);
+        b.fallSpeed=.12f+richScore*.008f+random01()*.05f;
+        b.swayAmount=.03f+random01()*.05f;
+        b.phase=random01()*6.28f;
+        b.flipSpeed=(random01()<.5f?-1.0f:1.0f)*(1.8f+random01()*2.4f);
+        b.halfHeight=.095f+random01()*.03f;
+        b.texture=moneyTextures.empty()?-1:int(random01()*moneyTextures.size())%int(moneyTextures.size());
+        const float roll=random01();   // small notes are common, 200s are rare
+        b.noteType=roll<.30f?0:roll<.58f?1:roll<.80f?2:roll<.94f?3:4;
+        bills.push_back(b);
+    }
+    constexpr float CATCH_MARGIN=.035f;   // forgiving: brushing a note with any finger catches it
+    for(auto it=bills.begin();it!=bills.end();){
+        FallingBill& b=*it;
+        b.phase+=dt;
+        b.uv.y+=b.fallSpeed*dt;
+        b.uv.x+=std::sin(b.phase*1.3f)*b.swayAmount*dt;
+        bool remove=false;
+        if(!handPoints.empty()){
+            // The note as a box (in height units) around its centre; any
+            // landmark inside it, plus a margin, catches the note.
+            const float texAspect=b.texture>=0?moneyTextures[b.texture].aspect:2.2f;
+            const float halfW=b.halfHeight*.5f*texAspect, halfH=b.halfHeight*.5f;
+            bool touched=false;
+            for(glm::vec2 p:handPoints)
+                if(std::abs((p.x-b.uv.x)*aspect)<halfW+CATCH_MARGIN&&std::abs(p.y-b.uv.y)<halfH+CATCH_MARGIN){ touched=true; break; }
+            if(touched){
+                ++richScore; richPounds+=NOTE_VALUES[b.noteType]; lastCatchAt=now; remove=true;
+                spawnSparkles(b.uv,16,glm::vec3(1.0f,.85f,.3f));
+                events.push_back(RichEvent::Caught);
+            }
+        }
+        if(!remove&&b.uv.y>1.10f){
+            remove=true;
+            if(richHearts>0){ --richHearts; heartLostAt[richHearts]=now; }
+            lastMissAt=now;
+            spawnSparkles(glm::vec2(b.uv.x,.97f),10,glm::vec3(1.0f,.2f,.2f));
+            events.push_back(RichEvent::Missed);
+        }
+        it=remove?bills.erase(it):it+1;
+    }
+    return events;
+}
+void updateSparkles(float dt){
+    dt=std::min(dt,.1f);
+    for(auto& s:sparkles){ s.age+=dt; s.uv+=s.velocity*dt; s.velocity*=std::exp(-dt*2.5f); s.velocity.y+=.25f*dt; }
+    sparkles.erase(std::remove_if(sparkles.begin(),sparkles.end(),[](const Sparkle& s){ return s.age>=s.life; }),sparkles.end());
+}
+void drawSparkles(float pixelAspect){
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE);
+    for(const auto& s:sparkles){
+        const float t=s.age/s.life, size=s.size*(1.0f-t*.5f);
+        drawSprite(1,s.uv.x*2.0f-1.0f-size*pixelAspect,1.0f-s.uv.y*2.0f-size,size*2.0f*pixelAspect,size*2.0f,
+                   glm::vec4(s.color,1.0f-t));
+    }
+    glDisable(GL_BLEND);
+}
+void drawBills(float aspect){
+    if(bills.empty()) return;
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(moneyProgram);
+    glUniform1f(glGetUniformLocation(moneyProgram,"aspect"),aspect);
+    glUniform1i(glGetUniformLocation(moneyProgram,"moneyTex"),0);
+    glBindVertexArray(moneyVao);
+    const int groups=std::max<int>(1,static_cast<int>(moneyTextures.size()));
+    for(int shadow=1;shadow>=0;--shadow){
+        glUniform1i(glGetUniformLocation(moneyProgram,"shadowPass"),shadow);
+        glUniform2f(glGetUniformLocation(moneyProgram,"shadowOffset"),shadow?.012f:0.0f,shadow?-.02f:0.0f);
+        for(int g=0;g<groups;++g){
+            const int texIndex=moneyTextures.empty()?-1:g;
+            std::vector<float> data;
+            for(const auto& b:bills){
+                if(b.texture!=texIndex) continue;
+                const float texAspect=texIndex>=0?moneyTextures[texIndex].aspect:2.2f;
+                const float spin=.35f*std::sin(b.phase*1.7f);
+                const float alpha=std::clamp((b.uv.y+.12f)/.12f,0.0f,1.0f);
+                data.insert(data.end(),{b.uv.x*2.0f-1.0f,1.0f-b.uv.y*2.0f,b.halfHeight*texAspect,b.halfHeight,
+                                        spin,b.phase*b.flipSpeed,alpha,float(b.noteType)});
+            }
+            if(data.empty()) continue;
+            glUniform1i(glGetUniformLocation(moneyProgram,"useTexture"),texIndex>=0);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,texIndex>=0?moneyTextures[texIndex].id:0);
+            glBindBuffer(GL_ARRAY_BUFFER,moneyInstanceVbo);
+            glBufferData(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(data.size()*sizeof(float)),data.data(),GL_STREAM_DRAW);
+            glDrawArraysInstanced(GL_TRIANGLES,0,6,static_cast<GLsizei>(data.size()/8));
+        }
+    }
+    glBindVertexArray(0); glDisable(GL_BLEND);
+}
+void drawRichHud(std::chrono::steady_clock::time_point now,float pixelAspect){
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    rect(-.97f,.64f,.46f,.20f,glm::vec4(.02f,.01f,.03f,.55f));   // plates keep the HUD readable
+    rect(.38f,.64f,.59f,.20f,glm::vec4(.02f,.01f,.03f,.55f));
+    for(int i=0;i<RICH_HEARTS;++i){
+        float size=.12f, fill=i<richHearts?1.0f:0.0f;
+        if(i>=richHearts&&heartLostAt[i].time_since_epoch().count()!=0){
+            const float t=std::chrono::duration<float>(now-heartLostAt[i]).count();
+            fill=std::clamp(1.0f-t/.45f,0.0f,1.0f);
+            size*=1.0f+.45f*std::exp(-t*5.0f)*std::abs(std::sin(t*18.0f));
+        }
+        const float cx=-.90f+float(i)*.13f, cy=.74f;
+        drawSprite(0,cx-size*.5f*pixelAspect,cy-size*.5f,size*pixelAspect,size,glm::vec4(1.0f),fill);
+    }
+    const std::string pounds=std::to_string(richPounds)+" EGP";
+    const std::string count=std::to_string(richScore)+"/"+std::to_string(RICH_GOAL)+" NOTES";
+    drawText(pounds,.92f-float(pounds.size())*6*.012f,.80f,.012f,glm::vec4(1.0f,.92f,.5f,1.0f));
+    drawText(count,.92f-float(count.size())*6*.007f,.705f,.007f,glm::vec4(1,1,1,.9f));
+    glDisable(GL_BLEND);
+}
+
+// Cool wish HUD: the finger-count dance on top of the disco.
+void drawCoolHud(){
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    const int required=std::min(danceStep+1,3);
+    rect(-.36f,.14f,.72f,.40f,glm::vec4(.06f,.02f,.12f,.55f));
+    drawCenteredText("SHOW THIS MANY FINGERS",0.0f,.47f,.009f,glm::vec4(1,1,1,.95f));
+    drawDigit(required,-.035f,.33f,.025f,glm::vec4(.92f,.82f,1,1));
+    for(int i=0;i<3;++i) rect(-.22f+float(i)*.18f,-.80f,.10f,.055f,
+        i<danceStep?glm::vec4(.2f,1.0f,.72f,1):glm::vec4(.40f,.32f,.54f,.8f));
+    glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
+}
+// Scene title that fades out over the first seconds of a wish.
+// Scene title: pops in as the ring opens, settles, then fades out.
+void drawSceneTitle(MissionId mission,float time){
+    const float t=time-.35f;
+    if(t<0.0f) return;
+    const float a=std::clamp(t/.25f,0.0f,1.0f)*std::clamp(1.0f-(t-2.6f)/.6f,0.0f,1.0f);
+    if(a<=0.0f) return;
+    const float pop=1.0f+.45f*std::exp(-t*5.0f)*std::cos(t*14.0f);   // springy bounce
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     const bool rich=mission==MissionId::TheRichLife;
-    const glm::vec4 veil=rich?glm::vec4(.18f,.10f,.015f,.62f):glm::vec4(.10f,.025f,.22f,.62f);
-    rect(-1.0f,-1.0f,2.0f,2.0f,veil);
-    if(rich){
-        // Warm luxury backdrop under the live money-collection mini-game.
-        rect(-.92f,-.86f,.14f,1.64f,glm::vec4(.72f,.43f,.10f,.72f));
-        rect(.78f,-.86f,.14f,1.64f,glm::vec4(.72f,.43f,.10f,.72f));
-        rect(-.62f,-.68f,1.24f,.10f,glm::vec4(.52f,.30f,.08f,.75f));
-    }else{
-        // Disco beams pulse behind the required gesture cue.
-        for(int i=0;i<7;++i){
-            const float x=-.90f+float(i)*.30f;
-            const float pulse=.35f+.35f*std::sin(time*3.0f+i);
-            rect(x,-.18f,.12f,1.05f,glm::vec4(.15f+pulse*.5f,.12f,.85f,pulse));
-        }
-        rect(-.68f,-.62f,1.36f,.18f,glm::vec4(.16f,.12f,.28f,.9f));
-    }
-    drawCenteredText(rich?"THE RICH LIFE":"THE COOL LIFE",0.0f,.68f,.018f,
-        rich?glm::vec4(1.0f,.82f,.35f,1):glm::vec4(.72f,.65f,1,1));
-    if(rich){
-        drawText("SCORE",-.90f,.80f,.010f,glm::vec4(1.0f,.94f,.62f,1));
-        int value=moneyScore; float sx=-.54f;
-        if(value>=10) drawDigit((value/10)%10,sx,.80f,.012f,glm::vec4(1,1,.82f,1)),sx+=.085f;
-        drawDigit(value%10,sx,.80f,.012f,glm::vec4(1,1,.82f,1));
-        drawCenteredText("TOUCH THE FLYING MONEY",0.0f,-.86f,.008f,glm::vec4(1,1,1,.95f));
-        for(const auto& item:moneyObjects) if(item.alive){
-            const float x=item.uv.x*2.0f-1.0f, y=1.0f-item.uv.y*2.0f;
-            const float w=item.size, h=item.size*.58f;
-            rect(x-w*.5f,y-h*.5f,w,h,glm::vec4(.12f,.72f,.32f,.98f));
-            rect(x-w*.38f,y-h*.30f,w*.76f,h*.60f,glm::vec4(.32f,.91f,.45f,.92f));
-            drawDigit(1,x-.012f,y+h*.12f,.004f,glm::vec4(.04f,.32f,.12f,1));
-        }
-    }else{
-        const int required=std::min(danceStep+1,3);
-        drawCenteredText("SHOW THIS MANY FINGERS",0.0f,.43f,.009f,glm::vec4(1,1,1,.95f));
-        drawDigit(required,-.035f,.25f,.025f,glm::vec4(.92f,.82f,1,1));
-        drawCenteredText("GESTURES ACCEPTED",0.0f,-.54f,.008f,glm::vec4(.90f,.86f,1,.95f));
-        for(int i=0;i<3;++i) rect(-.22f+float(i)*.18f,-.69f,.10f,.055f,
-            i<danceStep?glm::vec4(.2f,1.0f,.72f,1):glm::vec4(.40f,.32f,.54f,.8f));
-    }
+    drawCenteredText(rich?"THE RICH LIFE":"THE COOL LIFE",0.0f,.16f+.10f*(pop-1.0f),.022f*pop,
+        rich?glm::vec4(.55f,.92f,1.0f,a):glm::vec4(.85f,.70f,1.0f,a));
+    drawCenteredText(rich?"CATCH THE MONEY - DONT LET IT FALL":"DANCE WITH YOUR FINGERS",0.0f,-.06f,.009f,
+        glm::vec4(1,1,1,a*std::clamp((t-.4f)/.3f,0.0f,1.0f)));
     glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
 }
 void drawNetworkStatus(bool cameraReady,bool handsReady,bool maskReady){
@@ -1946,6 +2780,10 @@ int main(){
         std::cerr<<"Place your original lamp at assets/models/lamp.glb before running.\n";
         glfwTerminate(); return 2;
     }
+    initScenes();
+    loadSceneModel("mall",mallModel);
+    loadSceneCamera("mall",mallModel,mallCamera);
+    loadMoneyTextures();
     AsyncAudioPlayer audio;
     audio.loadAssets();
     audio.start();
@@ -1998,8 +2836,9 @@ int main(){
         const bool e=d&&!keyPrev[key]; keyPrev[key]=d; return e;
     };
     auto enterStage=[&](Stage next,std::chrono::steady_clock::time_point at){
+        static const char* names[]={"wait for snap","lamp","smoke","choices","rich wish","cool wish","mission complete","rich game over"};
+        std::cout<<"[stage] "<<names[static_cast<int>(next)]<<"\n"<<std::flush;
         stage=next; stageStart=at;
-        snapListener.armed=(next==Stage::WaitSnap);
         coverSince={}; coverFraction=0.0f; snapPinched=false;
         if(next==Stage::Smoke){
             // Hold the full-screen smoke for as long as audio 1 lasts.
@@ -2008,17 +2847,34 @@ int main(){
             smokeAudioStarted=false;
         }
         if(next==Stage::Choices){ wishHover=-1; wishArmed={false,false}; }
+        if(next==Stage::TheRichLife||next==Stage::TheCoolLife){
+            sceneGameStarted=false; sceneGoAt={}; sparkles.clear();
+            spawnSparkles(glm::vec2(.5f),40,next==Stage::TheRichLife?glm::vec3(.6f,.95f,1.0f):glm::vec3(.9f,.6f,1.0f));
+        }
         if(next==Stage::TheRichLife){
-            chosenMission=MissionId::TheRichLife;
-            moneyScore=0; spawnAccumulator=0.0f; moneyObjects.clear(); collectBursts.clear();
+            chosenMission=MissionId::TheRichLife; sceneStart=at;
+            resetRichGame();
+            audio.play(SoundCue::WishRich);
         }
         if(next==Stage::TheCoolLife){
-            chosenMission=MissionId::TheCoolLife;
+            chosenMission=MissionId::TheCoolLife; sceneStart=at;
             danceStep=0; stableFingerCount=0; stableGestureSince={};
         }
         lampScale=1.0f;
     };
     enterStage(Stage::WaitSnap,std::chrono::steady_clock::now());
+    // Development shortcuts: TWGW_START=rich|cool opens a wish world directly;
+    // TWGW_SCREENSHOT=file.png saves one frame after TWGW_SCREENSHOT_AFTER
+    // seconds (default 3) and quits.
+    if(const char* start=std::getenv("TWGW_START")){
+        const std::string v=start;
+        if(v=="rich") enterStage(Stage::TheRichLife,std::chrono::steady_clock::now());
+        else if(v=="cool") enterStage(Stage::TheCoolLife,std::chrono::steady_clock::now());
+    }
+    const char* screenshotPath=std::getenv("TWGW_SCREENSHOT");
+    const auto appStart=std::chrono::steady_clock::now();
+    const char* shotDelay=std::getenv("TWGW_SCREENSHOT_AFTER");   // seconds, default 3
+    const float screenshotAfter=shotDelay?std::max(0.5f,std::strtof(shotDelay,nullptr)):3.0f;
     seenSnapCount=snapListener.snapCount.load();
 
     while(!glfwWindowShouldClose(window)){
@@ -2032,7 +2888,34 @@ int main(){
             lampPos=glm::vec3(0.0f); lampAngle=0.0f; lampScale=1.0f;
         }
         if(keyEdge(GLFW_KEY_O)) showHandMaskDebug=!showHandMaskDebug;
-        if(keyEdge(GLFW_KEY_D)) handDebugMode=!handDebugMode;
+        const bool inWishScene=stage==Stage::TheRichLife||stage==Stage::TheCoolLife||
+                               stage==Stage::MissionComplete||stage==Stage::RichGameOver;
+        const bool shiftHeld=glfwGetKey(window,GLFW_KEY_LEFT_SHIFT)==GLFW_PRESS||
+                             glfwGetKey(window,GLFW_KEY_RIGHT_SHIFT)==GLFW_PRESS;
+        if(!shiftHeld&&keyEdge(GLFW_KEY_D)) handDebugMode=!handDebugMode;
+        // In the mall: Shift + W/A/S/D/Q/E moves the camera, Shift + arrows looks
+        // around, Shift + [ / ] zooms, Shift + P saves it to assets/models/mall.cam.
+        if(inWishScene&&shiftHeld&&chosenMission==MissionId::TheRichLife){
+            SceneCamera& cam=mallCamera;
+            auto held=[&](int key){ return glfwGetKey(window,key)==GLFW_PRESS; };
+            const float move=1.5f*dt, turn=45.0f*dt;
+            const glm::vec3 fwd=glm::normalize(glm::vec3(std::sin(glm::radians(cam.yaw)),0.0f,-std::cos(glm::radians(cam.yaw))));
+            const glm::vec3 right(-fwd.z,0.0f,fwd.x);
+            if(held(GLFW_KEY_W)) cam.pos+=fwd*move;
+            if(held(GLFW_KEY_S)) cam.pos-=fwd*move;
+            if(held(GLFW_KEY_D)) cam.pos+=right*move;
+            if(held(GLFW_KEY_A)) cam.pos-=right*move;
+            if(held(GLFW_KEY_E)) cam.pos.y+=move;
+            if(held(GLFW_KEY_Q)) cam.pos.y-=move;
+            if(held(GLFW_KEY_LEFT)) cam.yaw-=turn;
+            if(held(GLFW_KEY_RIGHT)) cam.yaw+=turn;
+            if(held(GLFW_KEY_UP)) cam.pitch=std::min(cam.pitch+turn,85.0f);
+            if(held(GLFW_KEY_DOWN)) cam.pitch=std::max(cam.pitch-turn,-85.0f);
+            if(held(GLFW_KEY_LEFT_BRACKET)) cam.fov=std::max(cam.fov-20.0f*dt,20.0f);
+            if(held(GLFW_KEY_RIGHT_BRACKET)) cam.fov=std::min(cam.fov+20.0f*dt,100.0f);
+            if(keyEdge(GLFW_KEY_P)) saveSceneCamera("mall",cam);
+        }
+
         Hand h[2]; { std::lock_guard<std::mutex> lock(handMutex); h[0]=hands[0]; h[1]=hands[1]; }
         const int64_t handSeen=lastHandDataMs.load();
         if(handSeen==0 || networkNowMs()-handSeen>250){ h[0]=Hand{}; h[1]=Hand{}; }
@@ -2140,10 +3023,10 @@ int main(){
         // Wishes are activated only by rubbing the tracked physical marker.
         if(keyEdge(GLFW_KEY_T)){ turntableOn=!turntableOn; std::cout<<"Turntable "<<(turntableOn?"ON":"OFF")<<"\n"; }
         if(keyEdge(GLFW_KEY_L)){ lightEstimation=!lightEstimation; std::cout<<"Light estimation "<<(lightEstimation?"ON":"OFF")<<"\n"; }
-        if(keyEdge(GLFW_KEY_S)){ shadowsEnabled=!shadowsEnabled; std::cout<<"Shadows "<<(shadowsEnabled?"ON":"OFF")<<"\n"; }
+        if(!shiftHeld&&keyEdge(GLFW_KEY_S)){ shadowsEnabled=!shadowsEnabled; std::cout<<"Shadows "<<(shadowsEnabled?"ON":"OFF")<<"\n"; }
         if(keyEdge(GLFW_KEY_G)){ groundShadow=!groundShadow; std::cout<<"Ground shadow "<<(groundShadow?"ON":"OFF")<<"\n"; }
-        if(glfwGetKey(window,GLFW_KEY_UP)==GLFW_PRESS)   exposure*=std::exp(dt*0.8f);
-        if(glfwGetKey(window,GLFW_KEY_DOWN)==GLFW_PRESS) exposure*=std::exp(-dt*0.8f);
+        if(!shiftHeld&&glfwGetKey(window,GLFW_KEY_UP)==GLFW_PRESS)   exposure*=std::exp(dt*0.8f);
+        if(!shiftHeld&&glfwGetKey(window,GLFW_KEY_DOWN)==GLFW_PRESS) exposure*=std::exp(-dt*0.8f);
         exposure=std::clamp(exposure,0.2f,4.0f);
 
         CameraFrame newFrame;
@@ -2247,9 +3130,16 @@ int main(){
         const float aspect=float(fbW)/float(std::max(fbH,1));
         const bool handUsable=h[0].present&&h[0].confidence>=0.55f;
 
-        // ---- 1. Snap: microphone click or thumb+middle pinch-and-release ----
-        if(stage==Stage::WaitSnap){
-            bool snapped=keyEdge(GLFW_KEY_SPACE);   // keyboard stand-in for testing
+        // ---- Snap: microphone click or thumb+middle pinch-and-release --------
+        // Snaps are listened for at the start of the story, to start a wish
+        // game once its intro has played, and to retry after losing.
+        const bool sceneWaitingForSnap=(stage==Stage::TheRichLife||stage==Stage::TheCoolLife)&&
+            !sceneGameStarted&&secondsSince(sceneStart)>=SCENE_INTRO_SECONDS;
+        const bool listeningForSnap=stage==Stage::WaitSnap||sceneWaitingForSnap||stage==Stage::RichGameOver;
+        snapListener.armed=listeningForSnap;
+        bool snapped=false;
+        if(listeningForSnap){
+            snapped=keyEdge(GLFW_KEY_SPACE);   // keyboard stand-in for testing
             const uint32_t micSnaps=snapListener.snapCount.load();
             if(micSnaps!=seenSnapCount){ seenSnapCount=micSnaps; snapped=true; std::cout<<"Snap heard\n"; }
             if(rawHand.present&&rawHand.confidence>=0.55f){
@@ -2262,8 +3152,16 @@ int main(){
                     else if(gap>0.80f){ snapPinched=false; snapped=true; std::cout<<"Snap gesture seen\n"; }
                 }
             }else snapPinched=false;
-            if(snapped) enterStage(Stage::Lamp,now);
-        }else seenSnapCount=snapListener.snapCount.load();
+        }else{ seenSnapCount=snapListener.snapCount.load(); snapPinched=false; }
+
+        if(stage==Stage::WaitSnap&&snapped) enterStage(Stage::Lamp,now);
+        if(sceneWaitingForSnap&&snapped){
+            sceneGameStarted=true; sceneGoAt=now;
+            const glm::vec2 at=rawHand.present?glm::vec2(rawHand.landmarks[9].x,rawHand.landmarks[9].y):glm::vec2(.5f);
+            spawnSparkles(at,30,glm::vec3(1.0f,.95f,.6f));
+            std::cout<<"[stage] game started\n";
+        }
+        if(stage==Stage::RichGameOver&&(snapped||keyEdge(GLFW_KEY_ENTER))) enterStage(Stage::TheRichLife,now);
 
         // ---- 2. Lamp on the marker; hand covering it starts the smoke -------
         if(stage==Stage::Lamp){
@@ -2323,45 +3221,21 @@ int main(){
         }else{
             handSpeed=0.0f; havePreviousInteractionPoint=false;
         }
-        if(stage==Stage::TheRichLife){
-            spawnAccumulator+=std::min(dt,.1f);
-            while(spawnAccumulator>=.72f){
-                spawnAccumulator-=.72f;
-                const float seed=float(moneyObjects.size()+moneyScore+1);
-                const bool fromSide=(int(seed*7.0f)%2)==0;
-                MoneyObject item;
-                item.phase=seed*1.73f;
-                item.size=.065f+.025f*std::abs(std::sin(seed*2.1f));
-                if(fromSide){
-                    item.uv=glm::vec2((int(seed*11.0f)%2)?-.06f:1.06f,.18f+.68f*std::abs(std::sin(seed*3.4f)));
-                    item.velocity=glm::vec2(item.uv.x<0?.30f:-.30f,.10f*std::sin(seed*2.7f));
-                }else{
-                    item.uv=glm::vec2(.08f+.84f*std::abs(std::sin(seed*4.1f)),-.08f);
-                    item.velocity=glm::vec2(.12f*std::sin(seed*2.0f),.25f+.12f*std::abs(std::sin(seed)));
-                }
-                moneyObjects.push_back(item);
+        if(inWishScene) updateSparkles(dt);
+        if(validInteractionHand){ lastHandLandmarks=h[0].landmarks; lastHandSeenAt=now; }
+        if(stage==Stage::TheRichLife&&sceneGameStarted){
+            std::vector<glm::vec2> handPoints;
+            if(validInteractionHand){
+                for(const auto& l:h[0].landmarks) handPoints.emplace_back(l.x,l.y);
+                handPoints.emplace_back(h[0].x,h[0].y);   // palm centre
             }
-            for(auto& item:moneyObjects) if(item.alive){
-                item.phase+=dt;
-                item.uv+=item.velocity*dt;
-                item.uv.x+=std::sin(item.phase*2.3f)*dt*.035f;
-                item.uv.y+=std::cos(item.phase*1.7f)*dt*.025f;
-                if(item.uv.x<-.15f||item.uv.x>1.15f||item.uv.y>1.15f) item.alive=false;
-                if(!item.alive||!validInteractionHand||handSpeed>2.8f) continue;
-                const float palmWidth=glm::length(glm::vec2((h[0].landmarks[5].x-h[0].landmarks[17].x)*float(fbW)/std::max(fbH,1),
-                                                             h[0].landmarks[5].y-h[0].landmarks[17].y));
-                const glm::vec2 delta((tip.x-item.uv.x)*float(fbW)/std::max(fbH,1),tip.y-item.uv.y);
-                const float hitRadius=.055f+std::clamp(palmWidth*.22f,.025f,.075f);
-                if(glm::length(delta)<hitRadius){
-                    item.alive=false; ++moneyScore; collectBursts.push_back({item.uv,0.0f});
-                    collisionTouched=true;
-                    if(moneyScore>=12){ stage=Stage::MissionComplete; stageStart=now; }
-                }
-            }
-            moneyObjects.erase(std::remove_if(moneyObjects.begin(),moneyObjects.end(),[](const MoneyObject& m){return !m.alive;}),moneyObjects.end());
-            for(auto& burst:collectBursts) burst.age+=dt;
-            collectBursts.erase(std::remove_if(collectBursts.begin(),collectBursts.end(),[](const CollectBurst& b){return b.age>.45f;}),collectBursts.end());
-        }else if(stage==Stage::TheCoolLife){
+            for(RichEvent e:updateRichGame(dt,now,handPoints,float(fbW)/float(std::max(fbH,1))))
+                if(e==RichEvent::Caught) collisionTouched=true;
+            if(richHearts<=0) enterStage(Stage::RichGameOver,now);
+            else if(richScore>=RICH_GOAL) enterStage(Stage::MissionComplete,now);
+        }else if(stage==Stage::RichGameOver){
+            updateRichGame(dt,now,{},float(fbW)/float(std::max(fbH,1)));   // let the last notes fall away
+        }else if(stage==Stage::TheCoolLife&&sceneGameStarted){
             int extended=0;
             if(validInteractionHand){
                 constexpr int tips[]={8,12,16,20};
@@ -2446,8 +3320,8 @@ int main(){
 
         glClearColor(.02f,.015f,.03f,1); glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
 
-        // Camera background.
-        if(cameraReady){
+        // Camera background (the wish worlds replace it with 3D scenes).
+        if(cameraReady&&!inWishScene){
             glDisable(GL_DEPTH_TEST); glUseProgram(bgProgram);
             glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,bgTexture);
             glUniform1i(glGetUniformLocation(bgProgram,"frameTex"),0);
@@ -2455,23 +3329,63 @@ int main(){
             glEnable(GL_DEPTH_TEST);
         }
 
-        if(stage==Stage::TheRichLife || stage==Stage::TheCoolLife || stage==Stage::MissionComplete){
-            drawMissionPlaceholder(chosenMission,secondsSince(stageStart));
-            if(chosenMission==MissionId::TheRichLife){
-                glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-                for(const auto& burst:collectBursts){
-                    const float x=burst.uv.x*2.0f-1.0f, y=1.0f-burst.uv.y*2.0f;
-                    const float radius=.018f+burst.age*.18f, alpha=1.0f-burst.age/.45f;
-                    rect(x-radius,y-radius,radius*2,radius*2,glm::vec4(1.0f,.82f,.18f,alpha));
-                    rect(x-radius*.45f,y-radius*.45f,radius*.9f,radius*.9f,glm::vec4(1.0f,1.0f,.78f,alpha));
+        if(inWishScene){
+            const bool rich=chosenMission==MissionId::TheRichLife;
+            const float sceneTime=secondsSince(sceneStart);
+            const float aspectNow=float(fbW)/float(std::max(fbH,1));
+            const float pxAspect=fbW>0?float(fbH)/float(fbW):.5625f;
+            const glm::vec3 handGlow=rich?glm::vec3(.35f,.85f,1.0f):glm::vec3(.85f,.45f,1.0f);
+            drawWishWorld(chosenMission,sceneTime,sceneTime,fbW,fbH);
+            if(rich) drawBills(aspectNow);
+            // The hand: a glowing hand built from the landmarks (always there
+            // while tracked, fading briefly when lost) and, on top, the real
+            // hand cut out of the camera when its mask is recent.
+            if(lastHandSeenAt.time_since_epoch().count()!=0){
+                const float lost=secondsSince(lastHandSeenAt);
+                drawGlowHand(lastHandLandmarks,aspectNow,sceneTime,std::clamp(1.0f-(lost-.15f)/.4f,0.0f,1.0f),handGlow);
+            }
+            if(cameraReady&&handMaskReady){
+                const float age=secondsSince(occlusionReceived);
+                if(age<.7f) drawHandCutout(maskW,maskH,handGlow,std::clamp(1.0f-(age-.25f)/.45f,0.0f,1.0f));
+            }
+            drawSparkles(pxAspect);
+            if(rich){
+                if(lastMissAt.time_since_epoch().count()!=0){
+                    const float t=secondsSince(lastMissAt);
+                    if(t<.6f) drawVignette(glm::vec4(.9f,.05f,.05f,.75f*(1.0f-t/.6f)));
                 }
-                glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
-            }else if(now<gestureFeedbackUntil){
+                if(lastCatchAt.time_since_epoch().count()!=0){
+                    const float t=secondsSince(lastCatchAt);
+                    if(t<.35f) drawVignette(glm::vec4(1.0f,.8f,.2f,.35f*(1.0f-t/.35f)));
+                }
+                drawRichHud(now,pxAspect);
+            }else if(stage==Stage::TheCoolLife&&sceneGameStarted){
+                drawCoolHud();
+                if(now<gestureFeedbackUntil){
+                    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+                    rect(-.34f,-.02f,.68f,.14f,glm::vec4(.38f,.10f,.8f,.72f));
+                    drawCenteredText("NICE MOVE!",0.0f,.08f,.012f,glm::vec4(1,1,1,1));
+                    glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
+                }
+            }
+            if(stage==Stage::TheRichLife||stage==Stage::TheCoolLife){
+                drawSceneIntro(sceneTime,aspectNow,rich?glm::vec3(.45f,.85f,1.0f):glm::vec3(.85f,.45f,1.0f));
+                drawSceneTitle(chosenMission,sceneTime);
+                if(!sceneGameStarted&&sceneTime>=SCENE_INTRO_SECONDS) drawPrompt("SNAP TO START",sceneTime);
+                if(sceneGameStarted&&secondsSince(sceneGoAt)<SCENE_GO_SECONDS){
+                    const float t=secondsSince(sceneGoAt);
+                    const float sc=.035f*(1.0f+.6f*std::exp(-t*6.0f));
+                    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+                    drawCenteredText("GO!",0.0f,.12f+sc*3.5f,sc,glm::vec4(1.0f,.95f,.5f,std::clamp(1.0f-(t-.5f)/.4f,0.0f,1.0f)));
+                    glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
+                }
+            }
+            if(stage==Stage::RichGameOver){
                 glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-                const float pulse=.10f+.04f*std::sin(secondsSince(gestureFeedbackUntil-std::chrono::milliseconds(650))*18.0f);
-                rect(-.34f,.10f,.68f,.20f,glm::vec4(.38f,.10f,.8f,.72f));
-                drawCenteredText("NICE MOVE!",0.0f,.20f,.012f,glm::vec4(1,1,1,1));
-                rect(-.34f,.095f,.68f,pulse,glm::vec4(.42f,.94f,.84f,.95f));
+                rect(-.72f,-.26f,1.44f,.56f,glm::vec4(.03f,.0f,.01f,.85f));
+                drawCenteredText("OUT OF HEARTS",0.0f,.18f,.018f,glm::vec4(1.0f,.35f,.4f,1));
+                drawCenteredText("YOU CAUGHT "+std::to_string(richPounds)+" EGP",0.0f,.0f,.011f,glm::vec4(1.0f,.9f,.5f,1));
+                drawCenteredText("SNAP TO TRY AGAIN",0.0f,-.14f,.009f,glm::vec4(1,1,1,1));
                 glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
             }
         }
@@ -2681,7 +3595,9 @@ int main(){
         else if(stage==Stage::Lamp) title+="Cover the lamp on the marker with your hand (C to test)";
         else if(stage==Stage::Smoke) title+="A wish is materializing...";
         else if(stage==Stage::Choices) title+="Hold your hand on a wish (1 cool, 2 rich)";
-        else if(stage==Stage::TheRichLife) title+="Rich mission | score "+std::to_string(moneyScore)+" / 12";
+        else if(stage==Stage::TheRichLife) title+="Rich wish | caught "+std::to_string(richScore)+" / "+std::to_string(RICH_GOAL)+
+            " | hearts "+std::to_string(richHearts)+"";
+        else if(stage==Stage::RichGameOver) title+="Out of hearts | snap (or ENTER) to try again";
         else if(stage==Stage::TheCoolLife) title+="Disco mission | next gesture "+std::to_string(std::min(danceStep+1,3));
         else title+="Mission complete | ENTER to play again";
         title+=" | ";
@@ -2713,6 +3629,16 @@ int main(){
         title+=showHandMaskDebug?" | O mask debug ON":" | O mask debug OFF";
         title+=" | M anchor, R reset";
         glfwSetWindowTitle(window,title.c_str());
+        if(screenshotPath&&secondsSince(appStart)>screenshotAfter){
+            cv::Mat shot(fbH,fbW,CV_8UC3);
+            glPixelStorei(GL_PACK_ALIGNMENT,1);
+            glReadBuffer(GL_BACK);
+            glReadPixels(0,0,fbW,fbH,GL_BGR,GL_UNSIGNED_BYTE,shot.data);
+            cv::flip(shot,shot,0);
+            cv::imwrite(screenshotPath,shot);
+            std::cout<<"Saved screenshot "<<screenshotPath<<"\n";
+            glfwSetWindowShouldClose(window,1);
+        }
 
         glfwSwapBuffers(window);
     }
@@ -2739,7 +3665,13 @@ int main(){
     if(discoveryThread.joinable()) discoveryThread.join();
     snapListener.stop();
     audio.stop();
-    for(const Mesh& mesh:meshes){ glDeleteVertexArrays(1,&mesh.vao); glDeleteBuffers(1,&mesh.vbo); }
+    for(const Model* m:{&lampModel,&mallModel})
+        for(const Mesh& mesh:m->meshes){ glDeleteVertexArrays(1,&mesh.vao); glDeleteBuffers(1,&mesh.vbo); }
+    for(const auto& t:moneyTextures) glDeleteTextures(1,&t.id);
+    glDeleteVertexArrays(1,&moneyVao); glDeleteBuffers(1,&moneyQuadVbo); glDeleteBuffers(1,&moneyInstanceVbo);
+    for(GLuint program:{sceneBackdropProgram,sceneLightsProgram,handCutoutProgram,spriteProgram,vignetteProgram,moneyProgram,
+                        glowHandProgram,sceneIntroProgram})
+        glDeleteProgram(program);
     for(GLuint texture:ownedMaterialTextures) glDeleteTextures(1,&texture);
     glDeleteTextures(1,&ibl.env); glDeleteTextures(1,&ibl.irradiance);
     glDeleteTextures(1,&ibl.prefilter); glDeleteTextures(1,&ibl.brdf);
