@@ -1,0 +1,5 @@
+"""Shared phone stream and frame-size settings for the Python tools."""
+
+PHONE_STREAM_URL = "http://10.175.100.229:8080/video"
+FRAME_WIDTH = 960
+FRAME_HEIGHT = 540

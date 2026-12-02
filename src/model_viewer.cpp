@@ -19,8 +19,10 @@
 
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
+#include <network_config.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
 #include <assimp/Importer.hpp>
@@ -36,15 +38,20 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <alsa/asoundlib.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <cstddef>
+#include <deque>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -58,8 +65,10 @@
 namespace {
 constexpr int WINDOW_W = 1280;
 constexpr int WINDOW_H = 720;
-constexpr int HAND_PORT = 5005;
-constexpr int CAMERA_PORT = 5006;
+const int HAND_PORT = network_config::handsPort;
+const int CAMERA_PORT = network_config::cameraPort;
+const int MARKER_PORT = network_config::markerPort;
+const int OCCLUSION_PORT = network_config::occlusionPort;
 constexpr const char* LAMP_PATH = "assets/models/lamp.glb";
 
 // Rendering quality knobs.
@@ -69,6 +78,11 @@ constexpr int IRR_SIZE = 32;
 constexpr int PREF_SIZE = 128;
 constexpr int PREF_LEVELS = 6;
 constexpr int BRDF_SIZE = 256;
+constexpr float MARKER_RUB_GRACE_SECONDS = 0.45f;
+constexpr float SMOKE_DURATION_SECONDS = 4.5f;
+// This point was measured in the transformed mesh coordinates of the current
+// assets/models/lamp.glb, at the open end of its spout.
+const glm::vec3 LAMP_SPOUT_MODEL(0.0f, 7.9f, -5.4f);
 
 // Light directions point TOWARD the light (world space, camera looks down -Z).
 const glm::vec3 KEY_DIR  = glm::normalize(glm::vec3(-0.70f, 0.55f, 0.40f));
@@ -90,6 +104,29 @@ const char* backgroundFS = R"(
 in vec2 Tex; out vec4 Frag;
 uniform sampler2D frameTex;
 void main(){ Frag=texture(frameTex,Tex); }
+)";
+const char* handOcclusionFS = R"(
+#version 460 core
+in vec2 Tex; out vec4 Frag;
+uniform sampler2D cameraTex, handMaskTex, virtualDepthTex;
+uniform float handDepth0, handDepth1, nearPlane, farPlane;
+uniform bool debugMask;
+void main(){
+    float label=texture(handMaskTex,Tex).r*255.0;
+    if(label<64.0) discard;
+    if(debugMask){
+        Frag=(label>190.0)?vec4(0.05,0.85,1.0,1.0):vec4(1.0,0.32,0.08,1.0);
+        return;
+    }
+    float handDepth=(label>190.0)?handDepth1:handDepth0;
+    float z=texture(virtualDepthTex,vec2(Tex.x,1.0-Tex.y)).r;
+    float virtualDepth=(2.0*nearPlane*farPlane)/
+        (farPlane+nearPlane-(2.0*z-1.0)*(farPlane-nearPlane));
+    // Monocular hand depth is approximate; tolerate small depth-estimation
+    // errors so a hand actually touching the lamp wins the comparison.
+    if(handDepth+0.12<virtualDepth) Frag=texture(cameraTex,Tex);
+    else discard;
+}
 )";
 
 const char* modelVS = R"(
@@ -286,6 +323,12 @@ const char* depthFS = R"(
 #version 460 core
 void main(){}
 )";
+const char* occlusionDepthVS = R"(
+#version 460 core
+layout(location=0) in vec3 aPos;
+uniform mat4 model, view, projection;
+void main(){ gl_Position=projection*view*model*vec4(aPos,1.0); }
+)";
 
 const char* floorVS = R"(
 #version 460 core
@@ -326,6 +369,49 @@ const char* flatFS = R"(
 #version 460 core
 out vec4 Frag; uniform vec4 color;
 void main(){ Frag=color; }
+)";
+const char* smokeVS = R"(
+#version 460 core
+layout(location=0) in vec2 p;
+layout(location=1) in vec2 uv;
+layout(location=2) in vec2 center;
+layout(location=3) in vec2 halfSize;
+layout(location=4) in vec4 tint;
+layout(location=5) in float seed;
+out vec2 Tex;
+out vec4 Tint;
+flat out float Seed;
+void main(){
+    Tex=uv; Tint=tint; Seed=seed;
+    gl_Position=vec4(center+p*halfSize,0.0,1.0);
+}
+)";
+const char* smokeFS = R"(
+#version 460 core
+in vec2 Tex; in vec4 Tint; flat in float Seed; out vec4 Frag;
+uniform float elapsed;
+float hash21(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7))+Seed*19.7)*43758.5453); }
+float noise2(vec2 p){
+    vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+    return mix(mix(hash21(i),hash21(i+vec2(1,0)),f.x),
+               mix(hash21(i+vec2(0,1)),hash21(i+vec2(1,1)),f.x),f.y);
+}
+float fbm(vec2 p){
+    float v=0.0,a=0.55;
+    for(int i=0;i<4;++i){ v+=noise2(p)*a; p=p*2.03+vec2(7.1,3.7); a*=0.5; }
+    return v/1.03125;
+}
+void main(){
+    vec2 q=Tex*2.0-1.0;
+    float n=fbm(Tex*4.5+vec2(elapsed*0.11,-elapsed*0.08));
+    float edge=0.88+(n-0.5)*0.52;
+    float cloud=1.0-smoothstep(edge-0.15,edge+0.12,length(q));
+    float folds=0.72+0.28*fbm(Tex*8.0+Seed*13.0+elapsed*0.04);
+    float alpha=cloud*folds*Tint.a;
+    if(alpha<0.008) discard;
+    vec3 smoke=mix(Tint.rgb,vec3(0.50,0.48,0.49),clamp(n*0.8,0.0,0.7));
+    Frag=vec4(smoke,alpha);
+}
 )";
 
 // ---- IBL baking shaders (run once at startup) ----
@@ -512,12 +598,31 @@ struct Prog {
 };
 
 // ---------------------------------------------------------------- network ---
-struct CameraFrame { std::vector<unsigned char> bytes; };
+struct CameraFrame {
+    std::vector<unsigned char> bytes;
+    uint64_t sequence = 0;
+};
 std::mutex frameMutex;
 CameraFrame latestFrame;
 std::atomic<bool> running{true};
 std::atomic<int> cameraListenFd{-1};
 std::atomic<int> cameraClientFd{-1};
+std::atomic<int64_t> lastCameraDataMs{0};
+std::atomic<int64_t> lastHandDataMs{0};
+std::atomic<int64_t> lastMarkerDataMs{0};
+std::atomic<int64_t> lastOcclusionDataMs{0};
+std::atomic<int> discoverySocketFd{-1};
+struct OcclusionFrame {
+    std::vector<unsigned char> png;
+    uint32_t sequence=0;
+    uint16_t width=0,height=0;
+    float depth0=10.0f,depth1=10.0f;
+    std::chrono::steady_clock::time_point received{};
+};
+std::mutex occlusionMutex;
+OcclusionFrame latestOcclusionFrame;
+std::atomic<int> occlusionListenFd{-1};
+std::atomic<int> occlusionClientFd{-1};
 
 bool recvAll(int fd, void* data, size_t n) {
     auto* p=static_cast<unsigned char*>(data);
@@ -528,6 +633,42 @@ bool recvAll(int fd, void* data, size_t n) {
         got+=static_cast<size_t>(r);
     }
     return got==n;
+}
+int64_t networkNowMs(){
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+void discoveryServer(){
+    const int fd=socket(AF_INET,SOCK_DGRAM,0);
+    if(fd<0){ std::cerr<<"Network discovery socket creation failed\n"; return; }
+    discoverySocketFd.store(fd);
+    int yes=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
+    timeval timeout{}; timeout.tv_usec=250000;
+    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+    sockaddr_in addr{}; addr.sin_family=AF_INET;
+    addr.sin_port=htons(network_config::discoveryPort); addr.sin_addr.s_addr=INADDR_ANY;
+    if(bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))<0){
+        std::cerr<<"Network discovery bind failed on UDP "<<network_config::discoveryPort<<"\n";
+        close(fd); discoverySocketFd.store(-1); return;
+    }
+    std::cout<<"Network discovery listening on UDP "<<network_config::discoveryPort<<"\n";
+    char packet[128];
+    while(running){
+        sockaddr_in peer{}; socklen_t peerSize=sizeof(peer);
+        const ssize_t n=recvfrom(fd,packet,sizeof(packet),0,
+            reinterpret_cast<sockaddr*>(&peer),&peerSize);
+        if(n<0){ if(!running) break; continue; }
+        static constexpr char request[]="TWGW_DISCOVER_V1";
+        if(n!=static_cast<ssize_t>(sizeof(request)-1) ||
+           std::memcmp(packet,request,sizeof(request)-1)!=0) continue;
+        const std::string response="TWGW_SERVER_V1 "+std::to_string(CAMERA_PORT)+" "+
+            std::to_string(HAND_PORT)+" "+std::to_string(MARKER_PORT)+" "+
+            std::to_string(OCCLUSION_PORT);
+        if(sendto(fd,response.data(),response.size(),0,
+             reinterpret_cast<sockaddr*>(&peer),peerSize)<0)
+            std::cerr<<"Could not reply to network discovery request\n";
+    }
+    close(fd); discoverySocketFd.store(-1);
 }
 void cameraServer(){
     int server=socket(AF_INET,SOCK_STREAM,0);
@@ -551,7 +692,12 @@ void cameraServer(){
             if(len==0 || len>8*1024*1024) break;
             std::vector<unsigned char> data(len);
             if(!recvAll(client,data.data(),len)) break;
-            { std::lock_guard<std::mutex> lock(frameMutex); latestFrame.bytes=std::move(data); }
+            lastCameraDataMs.store(networkNowMs());
+            {
+                std::lock_guard<std::mutex> lock(frameMutex);
+                latestFrame.bytes=std::move(data);
+                ++latestFrame.sequence;
+            }
         }
         cameraClientFd.store(-1);
         close(client);
@@ -561,29 +707,219 @@ void cameraServer(){
     close(server);
 }
 
+void occlusionServer(){
+    int server=socket(AF_INET,SOCK_STREAM,0);
+    if(server<0){ std::cerr<<"Hand occlusion TCP socket creation failed\n"; return; }
+    occlusionListenFd.store(server);
+    int yes=1; setsockopt(server,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
+    sockaddr_in addr{}; addr.sin_family=AF_INET; addr.sin_port=htons(OCCLUSION_PORT);
+    addr.sin_addr.s_addr=INADDR_ANY;
+    if(bind(server,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))<0 ||
+       listen(server,1)<0){
+        std::cerr<<"Hand occlusion TCP server failed on "<<OCCLUSION_PORT<<"\n";
+        close(server); occlusionListenFd.store(-1); return;
+    }
+    std::cout<<"Waiting for hand masks on TCP "<<OCCLUSION_PORT<<"...\n";
+    while(running){
+        int client=accept(server,nullptr,nullptr);
+        if(client<0){ if(!running) break; continue; }
+        occlusionClientFd.store(client);
+        std::cout<<"Hand occlusion stream connected.\n";
+        while(running){
+            uint32_t netLen=0;
+            if(!recvAll(client,&netLen,4)) break;
+            const uint32_t len=ntohl(netLen);
+            if(len<24 || len>8*1024*1024) break;
+            std::vector<unsigned char> packet(len);
+            if(!recvAll(client,packet.data(),packet.size())) break;
+            if(std::memcmp(packet.data(),"HOCC",4)!=0) continue;
+            uint32_t sequence=0,pngLen=0;
+            uint16_t width=0,height=0;
+            float depth0=0,depth1=0;
+            std::memcpy(&sequence,packet.data()+4,4);
+            std::memcpy(&width,packet.data()+8,2);
+            std::memcpy(&height,packet.data()+10,2);
+            std::memcpy(&depth0,packet.data()+12,4);
+            std::memcpy(&depth1,packet.data()+16,4);
+            std::memcpy(&pngLen,packet.data()+20,4);
+            if(!width || !height || width>4096 || height>4096 ||
+               pngLen!=len-24 || !std::isfinite(depth0) || !std::isfinite(depth1) ||
+               depth0<=0 || depth1<=0) continue;
+            OcclusionFrame frame;
+            frame.sequence=sequence; frame.width=width; frame.height=height;
+            frame.depth0=depth0; frame.depth1=depth1;
+            frame.png.assign(packet.begin()+24,packet.end());
+            frame.received=std::chrono::steady_clock::now();
+            lastOcclusionDataMs.store(networkNowMs());
+            std::lock_guard<std::mutex> lock(occlusionMutex);
+            latestOcclusionFrame=std::move(frame);
+        }
+        occlusionClientFd.store(-1);
+        close(client);
+        if(running) std::cout<<"Hand occlusion stream disconnected; waiting for reconnect.\n";
+    }
+    occlusionListenFd.store(-1);
+    close(server);
+}
+
 struct Hand {
     bool present=false;
+    float confidence=0.0f;
     float x=0.5f, y=0.5f;
-    bool pinch=false, snap=false;
+    float indexTipX=0.5f,indexTipY=0.5f;
     float roll=0.0f;
     float tiltX=0.0f, tiltY=0.0f;
+    std::array<glm::vec3,21> landmarks{};
+};
+struct OneEuroFilter {
+    bool initialized=false;
+    float previousRaw=0.0f, filtered=0.0f, filteredDerivative=0.0f;
+    static float alpha(float cutoff,float dt){
+        const float tau=1.0f/(6.28318530718f*cutoff);
+        return 1.0f/(1.0f+tau/dt);
+    }
+    float update(float value,float dt){
+        if(!initialized){
+            initialized=true; previousRaw=filtered=value; filteredDerivative=0.0f;
+            return value;
+        }
+        dt=std::clamp(dt,0.001f,0.1f);
+        const float derivative=(value-previousRaw)/dt;
+        previousRaw=value;
+        filteredDerivative+=alpha(1.0f,dt)*(derivative-filteredDerivative);
+        const float cutoff=1.4f+0.08f*std::abs(filteredDerivative);
+        filtered+=alpha(cutoff,dt)*(value-filtered);
+        return filtered;
+    }
+};
+struct HandCursorState {
+    bool initialized=false;
+    glm::vec2 position{0.5f,0.5f};
+    std::chrono::steady_clock::time_point lastSeen{};
 };
 std::mutex handMutex;
 Hand hands[2];
 std::atomic<int> handSocketFd{-1};
 
+// ARUC accepts the legacy 84/88-byte packets and the current 120-byte packet,
+// which also carries the four normalized detector corners.
+struct MarkerPose {
+    bool valid=false, visible=false, hasSequence=false;
+    uint32_t sequence=0, source=0;
+    float width=0, height=0, fx=0, fy=0, cx=0, cy=0;
+    bool hasCorners=false;
+    std::array<glm::vec2,4> corners{};
+    glm::mat3 rotation{1.0f};
+    glm::vec3 translation{0.0f};
+    std::chrono::steady_clock::time_point received{}, lastPacket{}, regionReceived{};
+};
+std::mutex markerMutex;
+MarkerPose latestMarkerPose;
+std::atomic<int> markerSocketFd{-1};
+
+void markerServer() {
+    const int fd=socket(AF_INET,SOCK_DGRAM,0);
+    if(fd<0){ std::cerr<<"Could not create marker UDP socket\n"; return; }
+    markerSocketFd.store(fd);
+    int yes=1;
+    setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
+    timeval timeout{}; timeout.tv_usec=150000;
+    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+
+    sockaddr_in addr{};
+    addr.sin_family=AF_INET; addr.sin_port=htons(MARKER_PORT); addr.sin_addr.s_addr=INADDR_ANY;
+    if(bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))<0){
+        std::cerr<<"Could not bind marker UDP "<<MARKER_PORT<<"\n";
+        close(fd); markerSocketFd.store(-1); return;
+    }
+    std::cout<<"ArUco pose receiver listening on UDP "<<MARKER_PORT<<"\n";
+
+    unsigned char packet[128];
+    while(running){
+        const ssize_t n=recvfrom(fd,packet,sizeof(packet),0,nullptr,nullptr);
+        if(n<0){ if(!running) break; continue; }
+        if((n!=84 && n!=88 && n!=120) || std::memcmp(packet,"ARUC",4)!=0) continue;
+        lastMarkerDataMs.store(networkNowMs());
+        uint32_t sequence=0;
+        uint32_t valid=0;
+        std::memcpy(&sequence,packet+4,sizeof(sequence));
+        std::memcpy(&valid,packet+8,sizeof(valid));
+        const size_t floatCount=(n==84)?18u:((n==88)?19u:27u);
+        float values[27]{};
+        std::memcpy(values,packet+12,floatCount*sizeof(float));
+        const size_t rOffset=(n==84)?6u:7u;
+        const size_t tOffset=rOffset+9u;
+        bool finite=true;
+        for(size_t i=0;i<floatCount;++i) finite=finite&&std::isfinite(values[i]);
+        const auto now=std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(markerMutex);
+        const bool senderRestarted=latestMarkerPose.hasSequence &&
+            std::chrono::duration<float>(now-latestMarkerPose.lastPacket).count()>1.0f;
+        if(latestMarkerPose.hasSequence && !senderRestarted &&
+           static_cast<int32_t>(sequence-latestMarkerPose.sequence)<=0) continue;
+        latestMarkerPose.hasSequence=true;
+        latestMarkerPose.sequence=sequence;
+        latestMarkerPose.source=valid;
+        latestMarkerPose.lastPacket=now;
+        latestMarkerPose.visible=((valid==1 || valid==2 || valid==3) && finite && values[0]>0 && values[1]>0 &&
+            values[2]>0 && values[3]>0 && values[tOffset+2]>0);
+        if(!latestMarkerPose.visible) continue; // HOLD the last valid pose.
+
+        latestMarkerPose.valid=true;
+        latestMarkerPose.width=values[0]; latestMarkerPose.height=values[1];
+        latestMarkerPose.fx=values[2]; latestMarkerPose.fy=values[3];
+        latestMarkerPose.cx=values[4]; latestMarkerPose.cy=values[5];
+        for(int row=0;row<3;++row)
+            for(int col=0;col<3;++col)
+                latestMarkerPose.rotation[col][row]=values[rOffset+row*3+col];
+        latestMarkerPose.translation=glm::vec3(
+            values[tOffset],values[tOffset+1],values[tOffset+2]);
+        latestMarkerPose.received=now;
+        if(n==120){
+            bool cornersOk=true;
+            for(int i=0;i<4;++i){
+                const float x=values[19+i*2],y=values[20+i*2];
+                cornersOk=cornersOk&&x>=-0.05f&&x<=1.05f&&y>=-0.05f&&y<=1.05f;
+                latestMarkerPose.corners[i]=glm::vec2(x,y);
+            }
+            if(cornersOk){
+                latestMarkerPose.hasCorners=true;
+                if(valid==1 || valid==2) latestMarkerPose.regionReceived=now;
+            }
+        }else{
+            // Backward compatibility: project the configured-size marker plane
+            // from the existing pose and intrinsics when no corners were sent.
+            const float markerSize=(n==88&&values[6]>0.0f)?values[6]:0.06f;
+            const float half=markerSize*0.5f;
+            const glm::vec3 object[4]={{-half,half,0},{half,half,0},{half,-half,0},{-half,-half,0}};
+            for(int i=0;i<4;++i){
+                const glm::vec3 c=latestMarkerPose.rotation*object[i]+latestMarkerPose.translation;
+                if(c.z<=0.0f){ latestMarkerPose.hasCorners=false; break; }
+                latestMarkerPose.corners[i]=glm::vec2(
+                    (latestMarkerPose.fx*c.x/c.z+latestMarkerPose.cx)/latestMarkerPose.width,
+                    (latestMarkerPose.fy*c.y/c.z+latestMarkerPose.cy)/latestMarkerPose.height);
+                latestMarkerPose.hasCorners=true;
+            }
+            if(latestMarkerPose.hasCorners&&(valid==1||valid==2)) latestMarkerPose.regionReceived=now;
+        }
+    }
+    close(fd); markerSocketFd.store(-1);
+}
+
 // H2PK packet: 4-byte magic, 4-byte sequence, then two 256-byte records.
-// Each record: 4 flag bytes (present, pinch, snap, reserved) + 21 xyz float32
+// Each record: presence, reserved, reserved, confidence + 21 xyz float32
 // landmarks (little-endian), for a total datagram size of 520 bytes.
 static bool decodeH2PKHand(const unsigned char* record, Hand& out) {
     out = Hand{};
     out.present = record[0] != 0;
-    out.pinch = record[1] != 0;
-    out.snap = record[2] != 0;
+    out.confidence = float(record[3]) / 255.0f;
     if (!out.present) return true;
 
     float lm[21][3]{};
     std::memcpy(lm, record + 4, sizeof(lm));
+    for(int i=0;i<21;++i) out.landmarks[i]=glm::vec3(lm[i][0],lm[i][1],lm[i][2]);
+    out.indexTipX=std::clamp(lm[8][0],0.0f,1.0f);
+    out.indexTipY=std::clamp(lm[8][1],0.0f,1.0f);
     constexpr int palmIds[] = {0, 5, 9, 13, 17};
     for (int id : palmIds) {
         out.x += lm[id][0] / 5.0f;
@@ -627,7 +963,7 @@ void handServer() {
         handSocketFd.store(-1);
         return;
     }
-    std::cout << "H2PK two-hand receiver listening on UDP " << HAND_PORT << "\n";
+    std::cout << "H2PK one-hand interaction receiver listening on UDP " << HAND_PORT << "\n";
 
     unsigned char packet[1024];
     while (running) {
@@ -637,6 +973,7 @@ void handServer() {
             continue; // timeout or transient receive error
         }
         if (n != 520 || std::memcmp(packet, "H2PK", 4) != 0) continue;
+        lastHandDataMs.store(networkNowMs());
 
         Hand decoded[2];
         decodeH2PKHand(packet + 8, decoded[0]);
@@ -949,7 +1286,11 @@ void initShadowMap(){
 
 // ------------------------------------------------------------ 2D overlay ---
 Prog modelProgram, depthProgram, floorProgram;
-GLuint bgProgram=0,flatProgram=0,bgTexture=0,bgVao=0,bgVbo=0,flatVao=0,flatVbo=0;
+GLuint bgProgram=0,flatProgram=0,smokeProgram=0,bgTexture=0,bgVao=0,bgVbo=0,flatVao=0,flatVbo=0;
+GLuint smokeVao=0,smokeQuadVbo=0,smokeInstancesVbo=0;
+GLuint handOcclusionProgram=0,handMaskTexture=0,virtualDepthTexture=0;
+GLuint handOcclusionDepthFbo=0,handDepthW=0,handDepthH=0;
+GLuint occlusionDepthProgram=0;
 void initQuad(){
     float bg[]={-1,-1,0,1, 1,-1,1,1, 1,1,1,0, -1,-1,0,1, 1,1,1,0, -1,1,0,0};
     glGenVertexArrays(1,&bgVao); glGenBuffers(1,&bgVbo);
@@ -965,7 +1306,37 @@ void initQuad(){
     glGenTextures(1,&bgTexture); glBindTexture(GL_TEXTURE_2D,bgTexture);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glGenTextures(1,&handMaskTexture); glBindTexture(GL_TEXTURE_2D,handMaskTexture);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glGenTextures(1,&virtualDepthTexture); glBindTexture(GL_TEXTURE_2D,virtualDepthTexture);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
     glGenVertexArrays(1,&emptyVao);
+}
+struct SmokeInstance {
+    float cx,cy,sx,sy,r,g,b,a,seed;
+};
+void initSmokeRenderer(){
+    smokeProgram=makeProgram(smokeVS,smokeFS);
+    const float quad[]={-1,-1,0,0, 1,-1,1,0, 1,1,1,1, -1,-1,0,0, 1,1,1,1, -1,1,0,1};
+    glGenVertexArrays(1,&smokeVao); glBindVertexArray(smokeVao);
+    glGenBuffers(1,&smokeQuadVbo); glBindBuffer(GL_ARRAY_BUFFER,smokeQuadVbo);
+    glBufferData(GL_ARRAY_BUFFER,sizeof(quad),quad,GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,4*sizeof(float),(void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,4*sizeof(float),(void*)(2*sizeof(float)));
+    glGenBuffers(1,&smokeInstancesVbo); glBindBuffer(GL_ARRAY_BUFFER,smokeInstancesVbo);
+    glBufferData(GL_ARRAY_BUFFER,378*sizeof(SmokeInstance),nullptr,GL_STREAM_DRAW);
+    constexpr GLsizei stride=sizeof(SmokeInstance);
+    glEnableVertexAttribArray(2); glVertexAttribPointer(2,2,GL_FLOAT,GL_FALSE,stride,(void*)offsetof(SmokeInstance,cx)); glVertexAttribDivisor(2,1);
+    glEnableVertexAttribArray(3); glVertexAttribPointer(3,2,GL_FLOAT,GL_FALSE,stride,(void*)offsetof(SmokeInstance,sx)); glVertexAttribDivisor(3,1);
+    glEnableVertexAttribArray(4); glVertexAttribPointer(4,4,GL_FLOAT,GL_FALSE,stride,(void*)offsetof(SmokeInstance,r)); glVertexAttribDivisor(4,1);
+    glEnableVertexAttribArray(5); glVertexAttribPointer(5,1,GL_FLOAT,GL_FALSE,stride,(void*)offsetof(SmokeInstance,seed)); glVertexAttribDivisor(5,1);
+    glBindVertexArray(0);
 }
 void rect(float x,float y,float w,float h,glm::vec4 color){
     glUseProgram(flatProgram);
@@ -974,7 +1345,7 @@ void rect(float x,float y,float w,float h,glm::vec4 color){
     glUniform4fv(glGetUniformLocation(flatProgram,"color"),1,glm::value_ptr(color));
     glBindVertexArray(flatVao); glDrawArrays(GL_TRIANGLE_FAN,0,4);
 }
-// Compact 5x7 glyphs for the labels on the two clickable wish cards.
+// Compact 5x7 glyphs for the wish cards and placeholder mission labels.
 const std::array<std::array<const char*,7>,10> digits={{
 {{"01110","10001","10011","10101","11001","10001","01110"}},
 {{"00100","01100","00100","00100","00100","00100","01110"}},
@@ -992,53 +1363,382 @@ void drawDigit(int d,float x,float y,float s,glm::vec4 c){
     for(int r=0;r<7;++r) for(int col=0;col<5;++col)
         if(digits[d][r][col]=='1') rect(x+col*s,y-r*s,s*.8f,s*.8f,c);
 }
+const std::array<const char*,7> glyph(char ch){
+    switch(ch){
+        case 'A': return {"01110","10001","10001","11111","10001","10001","10001"};
+        case 'B': return {"11110","10001","10001","11110","10001","10001","11110"};
+        case 'C': return {"01111","10000","10000","10000","10000","10000","01111"};
+        case 'E': return {"11111","10000","10000","11110","10000","10000","11111"};
+        case 'H': return {"10001","10001","10001","11111","10001","10001","10001"};
+        case 'I': return {"11111","00100","00100","00100","00100","00100","11111"};
+        case 'L': return {"10000","10000","10000","10000","10000","10000","11111"};
+        case 'N': return {"10001","11001","10101","10101","10011","10001","10001"};
+        case 'O': return {"01110","10001","10001","10001","10001","10001","01110"};
+        case 'P': return {"11110","10001","10001","11110","10000","10000","10000"};
+        case 'R': return {"11110","10001","10001","11110","10100","10010","10001"};
+        case 'S': return {"01111","10000","10000","01110","00001","00001","11110"};
+        case 'T': return {"11111","00100","00100","00100","00100","00100","00100"};
+        case 'D': return {"11110","10001","10001","10001","10001","10001","11110"};
+        case 'K': return {"10001","10010","10100","11000","10100","10010","10001"};
+        case 'M': return {"10001","11011","10101","10101","10001","10001","10001"};
+        case 'V': return {"10001","10001","10001","10001","10001","01010","00100"};
+        case 'W': return {"10001","10001","10001","10101","10101","10101","01010"};
+        case '!': return {"00100","00100","00100","00100","00100","00000","00100"};
+        default: return {"00000","00000","00000","00000","00000","00000","00000"};
+    }
+}
+void drawText(const std::string& text,float x,float y,float s,glm::vec4 c){
+    for(char ch:text){
+        const auto rows=glyph(ch);
+        for(int r=0;r<7;++r) for(int col=0;col<5;++col)
+            if(rows[r][col]=='1') rect(x+col*s,y-r*s,s*.8f,s*.8f,c);
+        x+=6*s;
+    }
+}
+void drawCenteredText(const std::string& text,float centerX,float y,float s,glm::vec4 c){
+    drawText(text,centerX-float(text.size())*6*s*.5f,y,s,c);
+}
+
+enum class SoundCue : size_t { Whoosh=0, Poof=1, Reveal=2 };
+struct AudioClip { std::vector<int16_t> stereo44100; };
+
+class AsyncAudioPlayer {
+public:
+    ~AsyncAudioPlayer(){ stop(); }
+    void loadAssets(){
+        const std::array<std::string,3> paths={
+            "assets/audio/01_magic_whoosh.wav",
+            "assets/audio/02_magic_poof.wav",
+            "assets/audio/03_magic_reveal.wav"
+        };
+        for(size_t i=0;i<paths.size();++i){
+            if(!loadWav(paths[i],clips[i])){
+                std::ifstream probe(paths[i],std::ios::binary);
+                if(!probe) std::cerr<<"Audio asset missing: "<<paths[i]<<"\n";
+                else std::cerr<<"Audio asset unsupported or unreadable: "<<paths[i]<<"\n";
+            }else ready[i]=true;
+        }
+        anyReady=ready[0]||ready[1]||ready[2];
+    }
+    void start(){ if(anyReady&&!worker.joinable()) worker=std::thread(&AsyncAudioPlayer::run,this); }
+    void play(SoundCue cue){
+        const size_t i=static_cast<size_t>(cue);
+        if(i>=ready.size()||!ready[i]) return;
+        { std::lock_guard<std::mutex> lock(mutex); pending.push_back(i); }
+        wake.notify_one();
+    }
+    void stop(){
+        { std::lock_guard<std::mutex> lock(mutex); stopping=true; }
+        wake.notify_all();
+        if(worker.joinable()) worker.join();
+    }
+private:
+    static uint16_t u16(const std::vector<uint8_t>& b,size_t i){ return uint16_t(b[i])|(uint16_t(b[i+1])<<8); }
+    static uint32_t u32(const std::vector<uint8_t>& b,size_t i){ return uint32_t(b[i])|(uint32_t(b[i+1])<<8)|(uint32_t(b[i+2])<<16)|(uint32_t(b[i+3])<<24); }
+    static bool loadWav(const std::string& path,AudioClip& out){
+        std::ifstream file(path,std::ios::binary|std::ios::ate);
+        if(!file) return false;
+        const auto length=file.tellg();
+        if(length<44) return false;
+        std::vector<uint8_t> bytes(static_cast<size_t>(length));
+        file.seekg(0); file.read(reinterpret_cast<char*>(bytes.data()),length);
+        if(!file||std::memcmp(bytes.data(),"RIFF",4)!=0||std::memcmp(bytes.data()+8,"WAVE",4)!=0) return false;
+        uint16_t format=0,channels=0,bits=0; uint32_t rate=0;
+        size_t dataOffset=0,dataSize=0;
+        for(size_t at=12;at+8<=bytes.size();){
+            const uint32_t chunk=u32(bytes,at+4); const size_t body=at+8;
+            if(body+chunk>bytes.size()) return false;
+            if(std::memcmp(bytes.data()+at,"fmt ",4)==0&&chunk>=16){
+                format=u16(bytes,body); channels=u16(bytes,body+2); rate=u32(bytes,body+4); bits=u16(bytes,body+14);
+            }else if(std::memcmp(bytes.data()+at,"data",4)==0){ dataOffset=body; dataSize=chunk; }
+            at=body+chunk+(chunk&1u);
+        }
+        if((format!=1&&format!=3)||(channels<1||channels>2)||rate<8000||rate>192000||!dataSize) return false;
+        if(!((format==1&&(bits==8||bits==16||bits==24||bits==32))||(format==3&&bits==32))) return false;
+        const size_t bytesPerSample=bits/8, frameBytes=bytesPerSample*channels;
+        if(frameBytes==0||dataSize<frameBytes) return false;
+        const size_t srcFrames=dataSize/frameBytes;
+        const size_t dstFrames=std::max<size_t>(1,static_cast<size_t>(std::llround(double(srcFrames)*44100.0/double(rate))));
+        auto sample=[&](size_t frame,int channel){
+            const size_t offset=dataOffset+frame*frameBytes+std::min<size_t>(channel,channels-1)*bytesPerSample;
+            if(format==3){ float value=0; std::memcpy(&value,bytes.data()+offset,4); return std::clamp(value,-1.0f,1.0f); }
+            if(bits==8) return (float(bytes[offset])-128.0f)/128.0f;
+            if(bits==16){ const int16_t v=static_cast<int16_t>(u16(bytes,offset)); return float(v)/32768.0f; }
+            if(bits==24){ int32_t v=int32_t(bytes[offset])|(int32_t(bytes[offset+1])<<8)|(int32_t(bytes[offset+2])<<16); if(v&0x800000) v|=~0xffffff; return float(v)/8388608.0f; }
+            const int32_t v=static_cast<int32_t>(u32(bytes,offset)); return float(double(v)/2147483648.0);
+        };
+        out.stereo44100.resize(dstFrames*2);
+        for(size_t i=0;i<dstFrames;++i){
+            const double src=double(i)*double(rate)/44100.0;
+            const size_t lo=std::min<size_t>(static_cast<size_t>(src),srcFrames-1), hi=std::min(lo+1,srcFrames-1);
+            const float mix=float(src-double(lo));
+            for(int ch=0;ch<2;++ch){
+                const int inCh=channels==1?0:ch;
+                const float v=sample(lo,inCh)*(1.0f-mix)+sample(hi,inCh)*mix;
+                out.stereo44100[i*2+ch]=static_cast<int16_t>(std::clamp(v,-1.0f,1.0f)*32767.0f);
+            }
+        }
+        return true;
+    }
+    struct Voice { size_t clip=0,frame=0; };
+    void run(){
+        snd_pcm_t* pcm=nullptr;
+        int rc=snd_pcm_open(&pcm,"default",SND_PCM_STREAM_PLAYBACK,0);
+        if(rc<0){ std::cerr<<"Audio output unavailable: "<<snd_strerror(rc)<<"\n"; return; }
+        rc=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,60000);
+        if(rc<0){ std::cerr<<"Audio device setup failed: "<<snd_strerror(rc)<<"\n"; snd_pcm_close(pcm); return; }
+        constexpr size_t frames=512;
+        std::array<int,frames*2> mixed{};
+        std::array<int16_t,frames*2> output{};
+        std::vector<Voice> voices;
+        while(true){
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                wake.wait_for(lock,std::chrono::milliseconds(4),[&]{return stopping||!pending.empty();});
+                while(!pending.empty()){ voices.push_back({pending.front(),0}); pending.pop_front(); }
+                if(stopping) break;
+            }
+            if(voices.empty()) continue;
+            mixed.fill(0);
+            for(auto it=voices.begin();it!=voices.end();){
+                const auto& clip=clips[it->clip].stereo44100;
+                const size_t available=clip.size()/2-it->frame, count=std::min(frames,available);
+                for(size_t f=0;f<count;++f){ mixed[f*2]+=clip[(it->frame+f)*2]; mixed[f*2+1]+=clip[(it->frame+f)*2+1]; }
+                it->frame+=count;
+                if(it->frame>=clip.size()/2) it=voices.erase(it); else ++it;
+            }
+            for(size_t i=0;i<output.size();++i) output[i]=static_cast<int16_t>(std::clamp(mixed[i],-32768,32767));
+            snd_pcm_sframes_t written=snd_pcm_writei(pcm,output.data(),frames);
+            if(written<0){ rc=snd_pcm_recover(pcm,static_cast<int>(written),1); if(rc<0) std::cerr<<"Audio playback error: "<<snd_strerror(rc)<<"\n"; }
+        }
+        snd_pcm_drop(pcm); snd_pcm_close(pcm);
+    }
+    std::array<AudioClip,3> clips;
+    std::array<bool,3> ready{false,false,false};
+    bool anyReady=false,stopping=false;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<size_t> pending;
+    std::thread worker;
+};
 
 // ------------------------------------------------------------ game state ---
-enum class Stage { WaitingForSnap, Smoke, Lamp, Choices, Chosen };
-Stage stage=Stage::WaitingForSnap;
+enum class MissionId { TheRichLife, TheCoolLife };
+enum class Stage { Smoke, Lamp, Choices, TheRichLife, TheCoolLife, MissionComplete };
+Stage stage=Stage::Lamp;
+MissionId chosenMission=MissionId::TheRichLife;
+OneEuroFilter handXFilters[2],handYFilters[2];
+OneEuroFilter landmarkXFilters[2][21],landmarkYFilters[2][21];
+HandCursorState handCursors[2];
 auto stageStart=std::chrono::steady_clock::now();
 glm::vec2 lampScreen(.5f,.55f);
-glm::vec2 lampPos(0.0f,0.0f);
+glm::vec3 lampPos(0.0f);
 float lampAngle=0.0f,lampScale=1.0f;
-float lampPitch=0.0f,lampYaw=0.0f;
-bool wasPinching[2]={false,false};
-bool wasNear[2]={false,false};
-float previousX[2]={0.0f,0.0f};
-int rubReversals[2]={0,0};
-int rubDirection[2]={0,0};
-std::chrono::steady_clock::time_point rubStart[2];
-std::string chosenWish;
+struct MoneyObject { glm::vec2 uv; glm::vec2 velocity; float phase=0.0f,size=0.075f; bool alive=true; };
+struct CollectBurst { glm::vec2 uv; float age=0.0f; };
+std::vector<MoneyObject> moneyObjects;
+std::vector<CollectBurst> collectBursts;
+int moneyScore=0, danceStep=0, stableFingerCount=0;
+float spawnAccumulator=0.0f, handSpeed=0.0f;
+std::chrono::steady_clock::time_point stableGestureSince{};
+std::chrono::steady_clock::time_point gestureFeedbackUntil{};
+glm::vec2 previousInteractionPoint(0.5f);
+bool havePreviousInteractionPoint=false;
+std::string debugGesture="NONE";
+bool collisionTouched=false;
+struct RubState {
+    bool active=false;
+    float previousU=0.0f, strokeTravel=0.0f, totalTravel=0.0f, candidateTravel=0.0f;
+    int direction=0,candidateDirection=0,reversals=0;
+    std::chrono::steady_clock::time_point started{},lastMove{};
+};
+RubState rubStates[2];
+std::array<glm::vec2,4> smoothedMarkerCorners{};
+std::array<glm::vec2,4> targetRubCorners{};
+bool haveRubRegion=false,smokeReturnsToChoices=false;
+uint32_t rubRegionSequence=0,smokeSoundMask=0;
+std::chrono::steady_clock::time_point rubRegionLastSeen{},rubRegionReacquired{};
+std::chrono::steady_clock::time_point lastRubTrigger{};
 
-glm::vec2 toNdc(const Hand& h){ return {h.x*2.0f-1.0f,1.0f-h.y*2.0f}; }
 float secondsSince(std::chrono::steady_clock::time_point t){
     return std::chrono::duration<float>(std::chrono::steady_clock::now()-t).count();
 }
-void drawSmoke(float time){
-    // Animated rising smoke puffs, rendered as translucent circles.
-    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-    for(int i=0;i<34;++i){
-        float phase=std::fmod(time*0.72f+i*0.137f,1.0f);
-        float x=lampScreen.x + std::sin(time*2.1f+i*1.7f)*(.025f+phase*.055f);
-        float y=lampScreen.y - phase*.30f;
-        float radius=.012f+phase*.035f;
-        glm::vec4 c(.82f,.86f,.91f,(1.0f-phase)*.24f);
-        // Draw a low-poly circular puff.
-        for(int k=0;k<14;++k){
-            float a=k*6.2831853f/14.0f;
-            rect((x-.5f*radius)+std::cos(a)*radius*.5f,
-                 (y-.5f*radius)+std::sin(a)*radius*.5f,
-                 radius*.5f,radius*.5f,c);
+void resetRubState(RubState& r){ r=RubState{}; }
+bool pointInMarkerQuad(glm::vec2 p,const std::array<glm::vec2,4>& q){
+    float sign=0.0f;
+    for(int i=0;i<4;++i){
+        const glm::vec2 a=q[i],b=q[(i+1)%4],d=b-a;
+        const float side=d.x*(p.y-a.y)-d.y*(p.x-a.x);
+        if(std::abs(side)<1e-6f) continue;
+        if(sign==0.0f) sign=side;
+        else if(sign*side<0.0f) return false;
+    }
+    return sign!=0.0f;
+}
+bool markerLocalPosition(glm::vec2 p,const std::array<glm::vec2,4>& q,glm::vec2& local){
+    const glm::vec2 p0=q[0],p1=q[1],p2=q[2],p3=q[3];
+    const float dx1=p1.x-p2.x,dx2=p3.x-p2.x,dx3=p0.x-p1.x+p2.x-p3.x;
+    const float dy1=p1.y-p2.y,dy2=p3.y-p2.y,dy3=p0.y-p1.y+p2.y-p3.y;
+    float g=0.0f,h=0.0f;
+    if(std::abs(dx3)>1e-6f||std::abs(dy3)>1e-6f){
+        const float denominator=dx1*dy2-dx2*dy1;
+        if(std::abs(denominator)<1e-7f) return false;
+        g=(dx3*dy2-dx2*dy3)/denominator;
+        h=(dx1*dy3-dx3*dy1)/denominator;
+    }
+    glm::mat3 homography(1.0f);
+    homography[0]=glm::vec3(p1.x-p0.x+g*p1.x,p1.y-p0.y+g*p1.y,g);
+    homography[1]=glm::vec3(p3.x-p0.x+h*p3.x,p3.y-p0.y+h*p3.y,h);
+    homography[2]=glm::vec3(p0.x,p0.y,1.0f);
+    const glm::vec3 uvw=glm::inverse(homography)*glm::vec3(p,1.0f);
+    if(std::abs(uvw.z)<1e-7f) return false;
+    local=glm::vec2(uvw)/uvw.z;
+    return std::isfinite(local.x)&&std::isfinite(local.y);
+}
+void drawSmoke(float time,glm::vec2 origin,float heightToWidth){
+    if(time<0.0f||time>SMOKE_DURATION_SECONDS) return;
+    auto random01=[](int n){ const float v=std::sin(float(n)*12.9898f+78.233f)*43758.5453f; return v-std::floor(v); };
+    const float expansion=1.0f-(1.0f-std::clamp(time/1.8f,0.0f,1.0f))*(1.0f-std::clamp(time/1.8f,0.0f,1.0f));
+    const float fill=std::clamp((time-.55f)/1.25f,0.0f,1.0f);
+    const float coverage=fill*fill*(3.0f-2.0f*fill);
+    float opacity=1.0f;
+    if(time>=.5f&&time<1.8f) opacity=glm::mix(.96f,.82f,(time-.5f)/1.3f);
+    else if(time>=1.8f&&time<3.3f) opacity=.98f;
+    else if(time>=3.3f) { const float d=std::clamp((time-3.3f)/1.2f,0.0f,1.0f); opacity=1.0f-d*d*(3.0f-2.0f*d); }
+    std::vector<SmokeInstance> particles; particles.reserve(378);
+    for(int row=0;row<9;++row) for(int col=0;col<14;++col){
+        const int id=row*14+col;
+        const float rnd=random01(id+1), angle=float(id)*2.39996323f+time*(.35f+rnd*.8f);
+        const float radius=(.025f+.98f*expansion)*std::sqrt(.15f+.85f*rnd);
+        const glm::vec2 radial=origin+glm::vec2(std::cos(angle),std::sin(angle))*radius;
+        const glm::vec2 target(-1.08f+float(col)*(2.16f/13.0f)+(random01(id+103)-.5f)*.11f,
+                                -1.08f+float(row)*(2.16f/8.0f)+(random01(id+207)-.5f)*.11f);
+        glm::vec2 center=glm::mix(radial,target,coverage);
+        center+=glm::vec2(std::sin(time*2.6f+id*.71f),std::cos(time*2.1f+id*.49f))*(.012f+.045f*(1.0f-coverage));
+        const float baseRadius=glm::mix(.055f,.30f,expansion)*(0.68f+random01(id+301)*.64f);
+        for(int layer=0;layer<3;++layer){
+            const float layerScale=layer==0?1.32f:(layer==1?1.0f:.72f);
+            const float layerAlpha=layer==0?.40f:(layer==1?.39f:.32f);
+            const float jitter=random01(id+401+layer*71);
+            const glm::vec2 layerCenter=center+glm::vec2(jitter-.5f,random01(id+503+layer*43)-.5f)*(.035f+.035f*(1.0f-coverage));
+            const float r=baseRadius*layerScale;
+            const float shade=.72f+random01(id+601+layer*37)*.22f;
+            particles.push_back({layerCenter.x,layerCenter.y,r*heightToWidth,r,
+                shade*.91f,shade*.95f,shade,opacity*layerAlpha*(.74f+jitter*.26f),random01(id+701+layer*13)});
         }
     }
-    glDisable(GL_BLEND);
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(smokeProgram);
+    glUniform1f(glGetUniformLocation(smokeProgram,"elapsed"),time);
+    glBindVertexArray(smokeVao); glBindBuffer(GL_ARRAY_BUFFER,smokeInstancesVbo);
+    glBufferSubData(GL_ARRAY_BUFFER,0,static_cast<GLsizeiptr>(particles.size()*sizeof(SmokeInstance)),particles.data());
+    glDrawArraysInstanced(GL_TRIANGLES,0,6,static_cast<GLsizei>(particles.size()));
+    glBindVertexArray(0); glDisable(GL_BLEND);
 }
 void drawChoices(){
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     rect(-.84f,-.72f,1.68f,.48f,glm::vec4(.035f,.025f,.06f,.88f));
     rect(-.77f,-.65f,.70f,.34f,glm::vec4(.35f,.19f,.08f,.96f));
     rect(.07f,-.65f,.70f,.34f,glm::vec4(.12f,.20f,.34f,.96f));
-    drawDigit(1,-.46f,-.48f,.018f,glm::vec4(1,.91f,.72f,1));
-    drawDigit(2,.38f,-.48f,.018f,glm::vec4(.88f,.94f,1,1));
+    drawCenteredText("I WANT TO BE",-.42f,-.43f,.008f,glm::vec4(1,.91f,.72f,1));
+    drawCenteredText("RICH!",-.42f,-.53f,.012f,glm::vec4(1,.91f,.72f,1));
+    drawCenteredText("I WANT TO BE",.42f,-.43f,.008f,glm::vec4(.88f,.94f,1,1));
+    drawCenteredText("COOL!",.42f,-.53f,.012f,glm::vec4(.88f,.94f,1,1));
+    drawCenteredText("PRESS 1 FOR RICH  -  PRESS 2 FOR COOL",0.0f,-.64f,.0065f,glm::vec4(1,1,1,.95f));
+    glDisable(GL_BLEND);
+}
+void drawMissionPlaceholder(MissionId mission,float time){
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    const bool rich=mission==MissionId::TheRichLife;
+    const glm::vec4 veil=rich?glm::vec4(.18f,.10f,.015f,.62f):glm::vec4(.10f,.025f,.22f,.62f);
+    rect(-1.0f,-1.0f,2.0f,2.0f,veil);
+    if(rich){
+        // Warm luxury backdrop under the live money-collection mini-game.
+        rect(-.92f,-.86f,.14f,1.64f,glm::vec4(.72f,.43f,.10f,.72f));
+        rect(.78f,-.86f,.14f,1.64f,glm::vec4(.72f,.43f,.10f,.72f));
+        rect(-.62f,-.68f,1.24f,.10f,glm::vec4(.52f,.30f,.08f,.75f));
+    }else{
+        // Disco beams pulse behind the required gesture cue.
+        for(int i=0;i<7;++i){
+            const float x=-.90f+float(i)*.30f;
+            const float pulse=.35f+.35f*std::sin(time*3.0f+i);
+            rect(x,-.18f,.12f,1.05f,glm::vec4(.15f+pulse*.5f,.12f,.85f,pulse));
+        }
+        rect(-.68f,-.62f,1.36f,.18f,glm::vec4(.16f,.12f,.28f,.9f));
+    }
+    drawCenteredText(rich?"THE RICH LIFE":"THE COOL LIFE",0.0f,.68f,.018f,
+        rich?glm::vec4(1.0f,.82f,.35f,1):glm::vec4(.72f,.65f,1,1));
+    if(rich){
+        drawText("SCORE",-.90f,.80f,.010f,glm::vec4(1.0f,.94f,.62f,1));
+        int value=moneyScore; float sx=-.54f;
+        if(value>=10) drawDigit((value/10)%10,sx,.80f,.012f,glm::vec4(1,1,.82f,1)),sx+=.085f;
+        drawDigit(value%10,sx,.80f,.012f,glm::vec4(1,1,.82f,1));
+        drawCenteredText("TOUCH THE FLYING MONEY",0.0f,-.86f,.008f,glm::vec4(1,1,1,.95f));
+        for(const auto& item:moneyObjects) if(item.alive){
+            const float x=item.uv.x*2.0f-1.0f, y=1.0f-item.uv.y*2.0f;
+            const float w=item.size, h=item.size*.58f;
+            rect(x-w*.5f,y-h*.5f,w,h,glm::vec4(.12f,.72f,.32f,.98f));
+            rect(x-w*.38f,y-h*.30f,w*.76f,h*.60f,glm::vec4(.32f,.91f,.45f,.92f));
+            drawDigit(1,x-.012f,y+h*.12f,.004f,glm::vec4(.04f,.32f,.12f,1));
+        }
+    }else{
+        const int required=std::min(danceStep+1,3);
+        drawCenteredText("SHOW THIS MANY FINGERS",0.0f,.43f,.009f,glm::vec4(1,1,1,.95f));
+        drawDigit(required,-.035f,.25f,.025f,glm::vec4(.92f,.82f,1,1));
+        drawCenteredText("GESTURES ACCEPTED",0.0f,-.54f,.008f,glm::vec4(.90f,.86f,1,.95f));
+        for(int i=0;i<3;++i) rect(-.22f+float(i)*.18f,-.69f,.10f,.055f,
+            i<danceStep?glm::vec4(.2f,1.0f,.72f,1):glm::vec4(.40f,.32f,.54f,.8f));
+    }
+    glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
+}
+void drawNetworkStatus(bool cameraReady,bool handsReady,bool maskReady){
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    rect(-1.0f,.89f,2.0f,.11f,glm::vec4(.015f,.015f,.025f,.78f));
+    const glm::vec4 label(1,1,1,.95f);
+    const glm::vec4 good(.15f,.9f,.35f,.95f), waiting(1.0f,.22f,.16f,.95f);
+    drawText("CAMERA",-.94f,.965f,.0053f,label);
+    rect(-.73f,.92f,.036f,.036f,cameraReady?good:waiting);
+    drawText("HANDS",-.28f,.965f,.0053f,label);
+    rect(-.09f,.92f,.036f,.036f,handsReady?good:waiting);
+    drawText("MASK",.35f,.965f,.0053f,label);
+    rect(.52f,.92f,.036f,.036f,maskReady?good:waiting);
+    glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
+}
+void drawHandCursor(int slot,const HandCursorState& cursor,
+                    std::chrono::steady_clock::time_point now,bool debug,float pixelAspect){
+    if(!cursor.initialized) return;
+    const float lostFor=std::chrono::duration<float>(now-cursor.lastSeen).count();
+    const bool tracked=lostFor<0.22f;
+    if(!tracked && lostFor>0.9f) return;
+    const float x=cursor.position.x*2.0f-1.0f;
+    const float y=1.0f-cursor.position.y*2.0f;
+    const float xRadiusScale=std::clamp(pixelAspect,0.1f,2.0f);
+    const float fade=tracked?1.0f:std::clamp(1.0f-(lostFor-0.22f)/0.68f,0.0f,1.0f);
+    glm::vec4 color=tracked?glm::vec4(.05f,.88f,1.0f,fade):glm::vec4(1.0f,.24f,.16f,fade);
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    const float radius=debug?.052f:.034f;
+    for(int k=0;k<20;++k){
+        const float angle=float(k)*6.28318530718f/20.0f;
+        const float px=x+std::cos(angle)*radius*xRadiusScale;
+        const float py=y+std::sin(angle)*radius;
+        rect(px-.0045f*xRadiusScale,py-.0045f,.009f*xRadiusScale,.009f,color);
+    }
+    if(tracked){
+        const glm::vec4 core=glm::vec4(.68f,.98f,1,1);
+        rect(x-.009f*xRadiusScale,y-.009f,.018f*xRadiusScale,.018f,core);
+        if(debug){
+            rect(x-.07f*xRadiusScale,y-.0015f,.14f*xRadiusScale,.003f,color);
+            rect(x-.0015f,y-.07f,.003f,.14f,color);
+            drawDigit(slot+1,x+.045f*xRadiusScale,y+.035f,.006f,glm::vec4(1,1,1,1));
+        }
+    }else{
+        rect(x-.009f*xRadiusScale,y-.009f,.018f*xRadiusScale,.018f,color);
+        rect(x-.014f*xRadiusScale,y-.002f,.028f*xRadiusScale,.004f,glm::vec4(.1f,.02f,.02f,fade));
+        rect(x-.002f*xRadiusScale,y-.014f,.004f*xRadiusScale,.028f,glm::vec4(.1f,.02f,.02f,fade));
+        drawText("LOST",x+.04f*xRadiusScale,y+.02f,.005f,color);
+    }
     glDisable(GL_BLEND);
 }
 }
@@ -1059,48 +1759,189 @@ int main(){
     while(glGetError()!=GL_NO_ERROR) {}
 
     bgProgram=makeProgram(backgroundVS,backgroundFS);
+    handOcclusionProgram=makeProgram(backgroundVS,handOcclusionFS);
+    occlusionDepthProgram=makeProgram(occlusionDepthVS,depthFS);
     flatProgram=makeProgram(flatVS,flatFS);
     modelProgram.id=makeProgram(modelVS,std::string(kVer)+shadowGLSL+modelFSBody);
     depthProgram.id=makeProgram(depthVS,depthFS);
     floorProgram.id=makeProgram(floorVS,std::string(kVer)+shadowGLSL+floorFSBody);
     initQuad();
+    initSmokeRenderer();
     bakeEnvironment();
     initShadowMap();
     if(!loadLamp()){
         std::cerr<<"Place your original lamp at assets/models/lamp.glb before running.\n";
         glfwTerminate(); return 2;
     }
-    std::thread cameraThread(cameraServer),handThread(handServer);
+    AsyncAudioPlayer audio;
+    audio.loadAssets();
+    audio.start();
+    std::thread cameraThread(cameraServer),handThread(handServer),markerThread(markerServer),
+                occlusionThread(occlusionServer),discoveryThread(discoveryServer);
 
-    glm::mat4 view=glm::lookAt(glm::vec3(0,0,3.2f),glm::vec3(0,0,0),glm::vec3(0,1,0));
-    glm::mat4 projection=glm::perspective(glm::radians(45.0f),
+    const glm::mat4 defaultView=glm::lookAt(glm::vec3(0,0,3.2f),glm::vec3(0,0,0),glm::vec3(0,1,0));
+    const glm::mat4 defaultProjection=glm::perspective(glm::radians(45.0f),
         float(WINDOW_W)/float(WINDOW_H),.05f,50.0f);
+    glm::mat4 markerToWorld(1.0f);
+    markerToWorld[0]=glm::vec4(1,0,0,0);   // marker +X -> world +X
+    markerToWorld[1]=glm::vec4(0,0,-1,0);  // marker +Y -> world -Z
+    markerToWorld[2]=glm::vec4(0,1,0,0);   // marker +Z -> world +Y
+    const glm::mat4 worldToMarker=glm::inverse(markerToWorld);
     GLuint currentW=0,currentH=0;
     bool cameraReady=false;
+    uint64_t uploadedFrameSequence=0;
+    bool handMaskReady=false, haveUploadedOcclusion=false;
+    bool showHandMaskDebug=false;
+    uint32_t uploadedOcclusionSequence=0;
+    GLuint maskW=0,maskH=0;
+    size_t handMaskPixels=0;
+    float occlusionDepth0=10.0f,occlusionDepth1=10.0f;
+    std::chrono::steady_clock::time_point occlusionReceived{};
     auto lastTime=std::chrono::steady_clock::now();
 
     // Look-dev state.
     bool lightEstimation=true, shadowsEnabled=true, groundShadow=true, turntableOn=false;
+    bool handDebugMode=false;
     float exposure=1.0f, turntableAngle=0.0f;
     glm::vec3 camTint(1.0f); float camGain=1.0f;
     float floorY=0.0f; bool floorInit=false;
     std::array<bool,GLFW_KEY_LAST+1> keyPrev{};
+    bool anchoringEnabled=true;
+    glm::vec3 filteredMarkerTranslation(0.0f), targetMarkerTranslation(0.0f);
+    glm::quat filteredMarkerRotation(1.0f,0.0f,0.0f,0.0f);
+    glm::quat targetMarkerRotation(1.0f,0.0f,0.0f,0.0f);
+    bool haveFilteredPose=false;
+    uint32_t filteredSequence=0;
+    bool havePreviousRaw=false;
+    glm::vec3 previousRawTranslation(0.0f);
+    glm::quat previousRawRotation(1.0f,0.0f,0.0f,0.0f);
+    std::chrono::steady_clock::time_point previousRawTime{};
+    float poseFollowRate=6.0f;
     auto keyEdge=[&](int key){
         const bool d=glfwGetKey(window,key)==GLFW_PRESS;
         const bool e=d&&!keyPrev[key]; keyPrev[key]=d; return e;
+    };
+    auto beginSmoke=[&](std::chrono::steady_clock::time_point at,bool returnToChoices){
+        stage=Stage::Smoke; stageStart=at; smokeReturnsToChoices=returnToChoices; smokeSoundMask=0;
+        for(auto& rub:rubStates) resetRubState(rub);
     };
 
     while(!glfwWindowShouldClose(window)){
         glfwPollEvents();
         auto now=std::chrono::steady_clock::now();
         float dt=std::chrono::duration<float>(now-lastTime).count(); lastTime=now;
+        collisionTouched=false;
         int fbW=WINDOW_W,fbH=WINDOW_H; glfwGetFramebufferSize(window,&fbW,&fbH);
+        if(keyEdge(GLFW_KEY_M)) anchoringEnabled=!anchoringEnabled;
+        if(keyEdge(GLFW_KEY_R)){
+            lampPos=glm::vec3(0.0f); lampAngle=0.0f; lampScale=1.0f;
+        }
+        if(keyEdge(GLFW_KEY_O)) showHandMaskDebug=!showHandMaskDebug;
+        if(keyEdge(GLFW_KEY_D)) handDebugMode=!handDebugMode;
         Hand h[2]; { std::lock_guard<std::mutex> lock(handMutex); h[0]=hands[0]; h[1]=hands[1]; }
+        const int64_t handSeen=lastHandDataMs.load();
+        if(handSeen==0 || networkNowMs()-handSeen>250){ h[0]=Hand{}; h[1]=Hand{}; }
+        for(int i=0;i<2;++i) if(h[i].present){
+            const float missingFor=handCursors[i].initialized
+                ?std::chrono::duration<float>(now-handCursors[i].lastSeen).count():0.0f;
+            h[i].x=handXFilters[i].update(h[i].x,dt);
+            h[i].y=handYFilters[i].update(h[i].y,dt);
+            for(int landmark=0;landmark<21;++landmark){
+                h[i].landmarks[landmark].x=landmarkXFilters[i][landmark].update(h[i].landmarks[landmark].x,dt);
+                h[i].landmarks[landmark].y=landmarkYFilters[i][landmark].update(h[i].landmarks[landmark].y,dt);
+            }
+            h[i].indexTipX=h[i].landmarks[8].x;
+            h[i].indexTipY=h[i].landmarks[8].y;
+            if(handCursors[i].initialized && missingFor>0.22f && missingFor<1.5f){
+                const float catchup=1.0f-std::exp(-std::max(dt,0.0f)*8.0f);
+                h[i].x=glm::mix(handCursors[i].position.x,h[i].x,catchup);
+                h[i].y=glm::mix(handCursors[i].position.y,h[i].y,catchup);
+                handXFilters[i].filtered=h[i].x;
+                handYFilters[i].filtered=h[i].y;
+            }
+            handCursors[i].initialized=true;
+            handCursors[i].position=glm::vec2(h[i].indexTipX,h[i].indexTipY);
+            handCursors[i].lastSeen=now;
+        }
+        MarkerPose arPose;
+        { std::lock_guard<std::mutex> lock(markerMutex); arPose=latestMarkerPose; }
+        const bool markerVisible=arPose.valid && arPose.visible &&
+            std::chrono::duration<float>(now-arPose.lastPacket).count()<0.45f;
+        if(arPose.valid&&arPose.visible&&arPose.hasCorners&&(arPose.source==1||arPose.source==2)&&
+           arPose.sequence!=rubRegionSequence){
+            const float age=haveRubRegion?std::chrono::duration<float>(now-rubRegionLastSeen).count():100.0f;
+            if(!haveRubRegion){
+                smoothedMarkerCorners=targetRubCorners=arPose.corners;
+                haveRubRegion=true; rubRegionReacquired={};
+            }else{
+                if(age>MARKER_RUB_GRACE_SECONDS) rubRegionReacquired=now;
+                targetRubCorners=arPose.corners;
+            }
+            rubRegionLastSeen=arPose.regionReceived;
+            rubRegionSequence=arPose.sequence;
+        }
+        const float regionAge=haveRubRegion?std::chrono::duration<float>(now-rubRegionLastSeen).count():100.0f;
+        const float regionBlend=1.0f-std::exp(-22.0f*std::max(dt,0.0f));
+        if(haveRubRegion) for(int i=0;i<4;++i)
+            smoothedMarkerCorners[i]=glm::mix(smoothedMarkerCorners[i],targetRubCorners[i],regionBlend);
+        const bool markerRegionActive=haveRubRegion&&regionAge<MARKER_RUB_GRACE_SECONDS&&
+            (rubRegionReacquired.time_since_epoch().count()==0||secondsSince(rubRegionReacquired)>.22f);
+        if(arPose.valid && arPose.visible && arPose.sequence!=filteredSequence){
+            const glm::quat observed=glm::normalize(glm::quat_cast(arPose.rotation));
+            if(!haveFilteredPose){
+                filteredMarkerTranslation=targetMarkerTranslation=arPose.translation;
+                filteredMarkerRotation=targetMarkerRotation=observed;
+                haveFilteredPose=true;
+            }else{
+                const float sampleDt=std::max(0.001f,
+                    std::chrono::duration<float>(arPose.received-previousRawTime).count());
+                float speed=0.0f;
+                float angularSpeed=0.0f;
+                if(havePreviousRaw){
+                    speed=glm::length(arPose.translation-previousRawTranslation)/sampleDt;
+                    const float qdot=std::clamp(std::abs(glm::dot(previousRawRotation,observed)),0.0f,1.0f);
+                    angularSpeed=2.0f*std::acos(qdot)/sampleDt;
+                }
+                poseFollowRate=6.0f+std::clamp(std::max(speed*4.0f,angularSpeed*.45f),0.0f,18.0f);
+                targetMarkerTranslation=arPose.translation;
+                targetMarkerRotation=observed;
+            }
+            previousRawTranslation=arPose.translation;
+            previousRawRotation=observed;
+            previousRawTime=arPose.received;
+            havePreviousRaw=true;
+            filteredSequence=arPose.sequence;
+        }
+        if(haveFilteredPose && markerVisible){
+            const float blend=1.0f-std::exp(-poseFollowRate*std::max(dt,0.0f));
+            filteredMarkerTranslation=glm::mix(filteredMarkerTranslation,targetMarkerTranslation,blend);
+            filteredMarkerRotation=glm::normalize(glm::slerp(
+                filteredMarkerRotation,targetMarkerRotation,blend));
+        }
+
+        const bool markerAnchored=anchoringEnabled && haveFilteredPose;
+        glm::mat4 view=defaultView, projection=defaultProjection;
+        glm::vec3 cameraPosition(0,0,3.2f);
+        if(markerAnchored){
+            glm::mat4 cvToGl(1.0f); cvToGl[1][1]=-1.0f; cvToGl[2][2]=-1.0f;
+            const glm::mat4 cameraFromMarker=cvToGl*
+                glm::translate(glm::mat4(1.0f),filteredMarkerTranslation)*
+                glm::mat4_cast(filteredMarkerRotation);
+            view=cameraFromMarker*worldToMarker;
+            constexpr float nearPlane=0.01f, farPlane=10.0f;
+            projection=glm::mat4(0.0f);
+            projection[0][0]=2.0f*arPose.fx/arPose.width;
+            projection[1][1]=2.0f*arPose.fy/arPose.height;
+            projection[2][0]=1.0f-2.0f*arPose.cx/arPose.width;
+            projection[2][1]=2.0f*arPose.cy/arPose.height-1.0f;
+            projection[2][2]=-(farPlane+nearPlane)/(farPlane-nearPlane);
+            projection[2][3]=-1.0f;
+            projection[3][2]=-(2.0f*farPlane*nearPlane)/(farPlane-nearPlane);
+            cameraPosition=glm::vec3(glm::inverse(view)*glm::vec4(0,0,0,1));
+        }
 
         // Debug keys (no hands needed to evaluate the look).
-        if(keyEdge(GLFW_KEY_SPACE) && stage==Stage::WaitingForSnap){
-            stage=Stage::Smoke; stageStart=now; lampScreen={.5f,.56f};
-        }
+        // Wishes are activated only by rubbing the tracked physical marker.
         if(keyEdge(GLFW_KEY_T)){ turntableOn=!turntableOn; std::cout<<"Turntable "<<(turntableOn?"ON":"OFF")<<"\n"; }
         if(keyEdge(GLFW_KEY_L)){ lightEstimation=!lightEstimation; std::cout<<"Light estimation "<<(lightEstimation?"ON":"OFF")<<"\n"; }
         if(keyEdge(GLFW_KEY_S)){ shadowsEnabled=!shadowsEnabled; std::cout<<"Shadows "<<(shadowsEnabled?"ON":"OFF")<<"\n"; }
@@ -1109,11 +1950,16 @@ int main(){
         if(glfwGetKey(window,GLFW_KEY_DOWN)==GLFW_PRESS) exposure*=std::exp(-dt*0.8f);
         exposure=std::clamp(exposure,0.2f,4.0f);
 
-        std::vector<unsigned char> jpg;
-        { std::lock_guard<std::mutex> lock(frameMutex); jpg=latestFrame.bytes; }
-        if(!jpg.empty()){
+        CameraFrame newFrame;
+        {
+            std::lock_guard<std::mutex> lock(frameMutex);
+            if(latestFrame.sequence!=uploadedFrameSequence)
+                newFrame=latestFrame;
+        }
+        if(!newFrame.bytes.empty()){
             int w=0,hh=0,channels=0;
-            unsigned char* pixels=stbi_load_from_memory(jpg.data(),(int)jpg.size(),&w,&hh,&channels,3);
+            unsigned char* pixels=stbi_load_from_memory(
+                newFrame.bytes.data(),static_cast<int>(newFrame.bytes.size()),&w,&hh,&channels,3);
             if(pixels){
                 glBindTexture(GL_TEXTURE_2D,bgTexture);
                 if((GLuint)w!=currentW||(GLuint)hh!=currentH){
@@ -1138,112 +1984,270 @@ int main(){
                 }
                 stbi_image_free(pixels); cameraReady=true;
             }
+            // Avoid repeatedly decoding a malformed frame; a later received frame
+            // has a new sequence and will still be processed normally.
+            uploadedFrameSequence=newFrame.sequence;
+        }
+
+        OcclusionFrame newOcclusion;
+        {
+            std::lock_guard<std::mutex> lock(occlusionMutex);
+            if(!haveUploadedOcclusion || latestOcclusionFrame.sequence!=uploadedOcclusionSequence)
+                newOcclusion=latestOcclusionFrame;
+        }
+        if(!newOcclusion.png.empty()){
+            int w=0,hh=0,channels=0;
+            unsigned char* mask=stbi_load_from_memory(newOcclusion.png.data(),
+                static_cast<int>(newOcclusion.png.size()),&w,&hh,&channels,1);
+            if(mask && w==newOcclusion.width && hh==newOcclusion.height){
+                glBindTexture(GL_TEXTURE_2D,handMaskTexture);
+                if(static_cast<GLuint>(w)!=maskW || static_cast<GLuint>(hh)!=maskH){
+                    glTexImage2D(GL_TEXTURE_2D,0,GL_R8,w,hh,0,GL_RED,GL_UNSIGNED_BYTE,mask);
+                    maskW=static_cast<GLuint>(w); maskH=static_cast<GLuint>(hh);
+                }else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,hh,GL_RED,GL_UNSIGNED_BYTE,mask);
+                handMaskReady=true;
+                haveUploadedOcclusion=true; uploadedOcclusionSequence=newOcclusion.sequence;
+                occlusionDepth0=newOcclusion.depth0; occlusionDepth1=newOcclusion.depth1;
+                occlusionReceived=newOcclusion.received;
+                handMaskPixels=static_cast<size_t>(std::count_if(mask,mask+static_cast<size_t>(w)*hh,
+                    [](unsigned char value){ return value>32; }));
+            }
+            if(mask) stbi_image_free(mask);
         }
         if(!lightEstimation){ camTint=glm::vec3(1.0f); camGain=1.0f; }
 
-        // Trigger sequence: snap -> smoke for 1.25 s -> lamp.
-        if(stage==Stage::WaitingForSnap && (h[0].snap||h[1].snap)){
-            stage=Stage::Smoke; stageStart=now; lampScreen={.5f,.56f};
-        }
-        if(stage==Stage::Smoke && secondsSince(stageStart)>1.25f){
-            stage=Stage::Lamp; stageStart=now;
+        auto buildLampModel=[&](){
+            glm::mat4 m(1.0f);
+            if(markerAnchored){
+                const float s=modelScale*(0.12f/1.15f)*lampScale;
+                const float baseY=lampPos.y+s*(modelCenter.y-modelLo.y);
+                m=glm::translate(m,glm::vec3(lampPos.x,baseY,lampPos.z));
+                m=glm::rotate(m,lampAngle,glm::vec3(0,1,0));
+                m=glm::scale(m,glm::vec3(s));
+                m=glm::translate(m,-modelCenter);
+            }else{
+                const float s=modelScale*.80f*lampScale;
+                m=glm::translate(m,glm::vec3(lampPos.x,lampPos.y,0.0f));
+                m=glm::rotate(m,lampAngle,glm::vec3(0,0,1));
+                m=glm::rotate(m,glm::radians(-12.0f)+turntableAngle,glm::vec3(0,1,0));
+                m=glm::scale(m,glm::vec3(s));
+                m=glm::translate(m,-modelCenter);
+            }
+            return m;
+        };
+        auto projectWorldPoint=[&](const glm::vec3& p){
+            const glm::vec4 clip=projection*view*glm::vec4(p,1.0f);
+            if(clip.w<=0.0001f) return glm::vec2(-10.0f);
+            return glm::vec2(clip.x/clip.w*.5f+.5f,.5f-clip.y/clip.w*.5f);
+        };
+        auto projectedLamp=[&](){
+            const glm::mat4 m=buildLampModel();
+            const glm::vec3 center=glm::vec3(m*glm::vec4(modelCenter,1.0f));
+            const float s=markerAnchored?modelScale*(.12f/1.15f)*lampScale:modelScale*.80f*lampScale;
+            const float radius=.5f*glm::length(modelHi-modelLo)*s;
+            const glm::vec3 right=glm::normalize(glm::vec3(glm::inverse(view)*glm::vec4(1,0,0,0)));
+            const glm::vec2 c=projectWorldPoint(center), edge=projectWorldPoint(center+right*radius);
+            return std::pair<glm::vec2,float>(c,glm::length(glm::vec2((edge.x-c.x)*fbW,(edge.y-c.y)*fbH)));
+        };
+        const glm::mat4 currentLampModel=buildLampModel();
+        const glm::vec3 spoutWorld=glm::vec3(currentLampModel*glm::vec4(LAMP_SPOUT_MODEL,1.0f));
+        glm::vec2 smokeOriginUv=projectWorldPoint(spoutWorld);
+        if(smokeOriginUv.x<0.0f||smokeOriginUv.x>1.0f||smokeOriginUv.y<0.0f||smokeOriginUv.y>1.0f)
+            smokeOriginUv=projectedLamp().first;
+        const glm::vec2 smokeOriginNdc(2.0f*smokeOriginUv.x-1.0f,1.0f-2.0f*smokeOriginUv.y);
+        if(stage==Stage::Smoke){
+            const float smokeTime=secondsSince(stageStart);
+            if(!(smokeSoundMask&1u)){ audio.play(SoundCue::Poof); smokeSoundMask|=1u; }
+            if(smokeTime>=.5f&&!(smokeSoundMask&2u)){ audio.play(SoundCue::Whoosh); smokeSoundMask|=2u; }
+            if(smokeTime>=3.3f&&!(smokeSoundMask&4u)){ audio.play(SoundCue::Reveal); smokeSoundMask|=4u; }
+            if(smokeTime>=SMOKE_DURATION_SECONDS){
+                stage=smokeReturnsToChoices?Stage::Choices:Stage::Lamp;
+                stageStart=now; smokeReturnsToChoices=false;
+            }
         }
 
-        // Pinch to grab. One hand moves the lamp; two pinches rotate and scale it.
-        if(stage==Stage::Lamp || stage==Stage::Choices){
-            int grab=-1;
-            for(int i=0;i<2;++i) if(h[i].present && h[i].pinch) grab=i;
-            if(grab>=0 && stage==Stage::Lamp){
-                glm::vec2 p=toNdc(h[grab]);
-                const float follow=1.0f-std::exp(-dt*11.0f);
-                lampPos.x=glm::mix(lampPos.x,p.x*1.55f,follow);
-                lampPos.y=glm::mix(lampPos.y,p.y*1.05f,follow);
-                lampScreen={h[grab].x,h[grab].y};
-                if(!(h[0].present&&h[1].present&&h[0].pinch&&h[1].pinch)){
-                    const float targetRoll=h[grab].roll;
-                    lampAngle += (targetRoll-lampAngle)*std::min(1.0f,dt*6.0f);
-                    lampPitch += (h[grab].tiltX-lampPitch)*std::min(1.0f,dt*4.0f);
-                    lampYaw += (h[grab].tiltY-lampYaw)*std::min(1.0f,dt*4.0f);
+        if(stage==Stage::Lamp){
+            for(int i=0;i<1;++i){
+                RubState& rub=rubStates[i];
+                glm::vec2 local;
+                const glm::vec2 fingertip(h[i].indexTipX,h[i].indexTipY);
+                if(!h[i].present || h[i].confidence<0.55f){
+                    if(rub.active && std::chrono::duration<float>(now-rub.lastMove).count()>0.24f)
+                        resetRubState(rub);
+                    continue;
+                }
+                if(!markerRegionActive || !pointInMarkerQuad(fingertip,smoothedMarkerCorners) ||
+                   !markerLocalPosition(fingertip,smoothedMarkerCorners,local)){
+                    if(rub.active && std::chrono::duration<float>(now-rub.lastMove).count()>0.24f)
+                        resetRubState(rub);
+                    continue;
+                }
+                if(!rub.active){
+                    rub.active=true; rub.previousU=local.x; rub.started=rub.lastMove=now;
+                    continue;
+                }
+                const float elapsed=std::chrono::duration<float>(now-rub.started).count();
+                const float idle=std::chrono::duration<float>(now-rub.lastMove).count();
+                if(elapsed>2.8f||idle>.65f){
+                    resetRubState(rub); rub.active=true; rub.previousU=local.x; rub.started=rub.lastMove=now;
+                    continue;
+                }
+                const float delta=local.x-rub.previousU; rub.previousU=local.x;
+                const float distance=std::abs(delta);
+                if(distance<.004f) continue;
+                rub.totalTravel+=distance; rub.lastMove=now;
+                const int direction=delta>0.0f?1:-1;
+                if(rub.direction==0){
+                    if(distance>=.025f){ rub.direction=direction; rub.strokeTravel=distance; }
+                }else if(direction==rub.direction){
+                    rub.strokeTravel+=distance; rub.candidateDirection=0; rub.candidateTravel=0.0f;
+                }else{
+                    if(rub.candidateDirection!=direction){ rub.candidateDirection=direction; rub.candidateTravel=distance; }
+                    else rub.candidateTravel+=distance;
+                    if(rub.strokeTravel>=.12f&&rub.candidateTravel>=.10f){
+                        ++rub.reversals; rub.direction=direction;
+                        rub.strokeTravel=rub.candidateTravel;
+                        rub.candidateDirection=0; rub.candidateTravel=0.0f;
+                    }
+                }
+                const float cooldown=lastRubTrigger.time_since_epoch().count()==0?100.0f:
+                    std::chrono::duration<float>(now-lastRubTrigger).count();
+                if(rub.reversals>=4&&rub.totalTravel>=.68f&&elapsed>=.45f&&elapsed<=2.8f&&cooldown>=1.5f){
+                    lastRubTrigger=now;
+                    beginSmoke(now,true);
+                    break;
                 }
             }
-            if(h[0].present&&h[1].present&&h[0].pinch&&h[1].pinch&&stage==Stage::Lamp){
-                float dx=h[1].x-h[0].x,dy=h[1].y-h[0].y;
-                const float targetAngle=std::atan2(dy,dx);
-                const float targetScale=std::clamp(std::sqrt(dx*dx+dy*dy)*2.0f,.65f,1.65f);
-                lampAngle += (targetAngle-lampAngle)*std::min(1.0f,dt*9.0f);
-                lampScale += (targetScale-lampScale)*std::min(1.0f,dt*7.0f);
-                const float targetPitch=(h[0].tiltX+h[1].tiltX)*0.45f;
-                const float targetYaw=(h[0].tiltY+h[1].tiltY)*0.45f;
-                lampPitch += (targetPitch-lampPitch)*std::min(1.0f,dt*5.0f);
-                lampYaw += (targetYaw-lampYaw)*std::min(1.0f,dt*5.0f);
-            }
-
-            // Rub gesture: move an open hand back-and-forth close to the lamp.
-            for(int i=0;i<2;++i){
-                if(!h[i].present || h[i].pinch){ rubDirection[i]=0; continue; }
-                float sx=lampPos.x/3.1f+.5f, sy=.5f-lampPos.y/2.1f;
-                float dx=h[i].x-sx,dy=h[i].y-sy;
-                bool near=std::sqrt(dx*dx+dy*dy)<.24f;
-                if(near){
-                    float delta=h[i].x-previousX[i];
-                    int dir=(delta>.012f)?1:((delta<-.012f)?-1:0);
-                    if(dir && rubDirection[i] && dir!=rubDirection[i]){
-                        if(secondsSince(rubStart[i])>2.4f){ rubReversals[i]=0; rubStart[i]=now; }
-                        ++rubReversals[i];
-                        if(rubReversals[i]>=4 && stage==Stage::Lamp){
-                            stage=Stage::Choices; stageStart=now; rubReversals[i]=0;
-                        }
-                    }
-                    if(dir) rubDirection[i]=dir;
-                }else{ rubReversals[i]=0; rubDirection[i]=0; rubStart[i]=now; }
-                previousX[i]=h[i].x;
-            }
         }
 
-        // Pinch on either card to select it.
+        // Mission selection is keyboard driven so the hand remains reserved
+        // for marker rubbing, money collection, and dance gestures.
         if(stage==Stage::Choices){
-            for(int i=0;i<2;++i){
-                bool rising=h[i].present&&h[i].pinch&&!wasPinching[i];
-                if(rising){
-                    if(h[i].x>.12f&&h[i].x<.48f&&h[i].y>.62f&&h[i].y<.88f){
-                        chosenWish="WISH 1"; stage=Stage::Chosen;
-                    }else if(h[i].x>.52f&&h[i].x<.88f&&h[i].y>.62f&&h[i].y<.88f){
-                        chosenWish="WISH 2"; stage=Stage::Chosen;
-                    }
-                }
+            if(keyEdge(GLFW_KEY_1)){
+                chosenMission=MissionId::TheRichLife; stage=Stage::TheRichLife; stageStart=now;
+                moneyScore=0; spawnAccumulator=0.0f; moneyObjects.clear(); collectBursts.clear();
+            }else if(keyEdge(GLFW_KEY_2)){
+                chosenMission=MissionId::TheCoolLife; stage=Stage::TheCoolLife; stageStart=now;
+                danceStep=0; stableFingerCount=0; stableGestureSince={};
             }
         }
-        for(int i=0;i<2;++i) wasPinching[i]=h[i].present&&h[i].pinch;
+
+        // The sole hand is slot zero. Its index tip is the interaction point;
+        // palm width only enlarges collision tolerance in the money mission.
+        const bool validInteractionHand=h[0].present&&h[0].confidence>=0.55f;
+        const glm::vec2 tip(h[0].indexTipX,h[0].indexTipY);
+        if(validInteractionHand){
+            handSpeed=havePreviousInteractionPoint
+                ?glm::length(glm::vec2((tip.x-previousInteractionPoint.x)*float(fbW)/std::max(fbH,1),
+                                       tip.y-previousInteractionPoint.y))/std::max(dt,.001f):0.0f;
+            previousInteractionPoint=tip; havePreviousInteractionPoint=true;
+        }else{
+            handSpeed=0.0f; havePreviousInteractionPoint=false;
+        }
+        if(stage==Stage::TheRichLife){
+            spawnAccumulator+=std::min(dt,.1f);
+            while(spawnAccumulator>=.72f){
+                spawnAccumulator-=.72f;
+                const float seed=float(moneyObjects.size()+moneyScore+1);
+                const bool fromSide=(int(seed*7.0f)%2)==0;
+                MoneyObject item;
+                item.phase=seed*1.73f;
+                item.size=.065f+.025f*std::abs(std::sin(seed*2.1f));
+                if(fromSide){
+                    item.uv=glm::vec2((int(seed*11.0f)%2)?-.06f:1.06f,.18f+.68f*std::abs(std::sin(seed*3.4f)));
+                    item.velocity=glm::vec2(item.uv.x<0?.30f:-.30f,.10f*std::sin(seed*2.7f));
+                }else{
+                    item.uv=glm::vec2(.08f+.84f*std::abs(std::sin(seed*4.1f)),-.08f);
+                    item.velocity=glm::vec2(.12f*std::sin(seed*2.0f),.25f+.12f*std::abs(std::sin(seed)));
+                }
+                moneyObjects.push_back(item);
+            }
+            for(auto& item:moneyObjects) if(item.alive){
+                item.phase+=dt;
+                item.uv+=item.velocity*dt;
+                item.uv.x+=std::sin(item.phase*2.3f)*dt*.035f;
+                item.uv.y+=std::cos(item.phase*1.7f)*dt*.025f;
+                if(item.uv.x<-.15f||item.uv.x>1.15f||item.uv.y>1.15f) item.alive=false;
+                if(!item.alive||!validInteractionHand||handSpeed>2.8f) continue;
+                const float palmWidth=glm::length(glm::vec2((h[0].landmarks[5].x-h[0].landmarks[17].x)*float(fbW)/std::max(fbH,1),
+                                                             h[0].landmarks[5].y-h[0].landmarks[17].y));
+                const glm::vec2 delta((tip.x-item.uv.x)*float(fbW)/std::max(fbH,1),tip.y-item.uv.y);
+                const float hitRadius=.055f+std::clamp(palmWidth*.22f,.025f,.075f);
+                if(glm::length(delta)<hitRadius){
+                    item.alive=false; ++moneyScore; collectBursts.push_back({item.uv,0.0f});
+                    collisionTouched=true;
+                    if(moneyScore>=12){ stage=Stage::MissionComplete; stageStart=now; }
+                }
+            }
+            moneyObjects.erase(std::remove_if(moneyObjects.begin(),moneyObjects.end(),[](const MoneyObject& m){return !m.alive;}),moneyObjects.end());
+            for(auto& burst:collectBursts) burst.age+=dt;
+            collectBursts.erase(std::remove_if(collectBursts.begin(),collectBursts.end(),[](const CollectBurst& b){return b.age>.45f;}),collectBursts.end());
+        }else if(stage==Stage::TheCoolLife){
+            int extended=0;
+            if(validInteractionHand){
+                constexpr int tips[]={8,12,16,20};
+                constexpr int pips[]={6,10,14,18};
+                const glm::vec2 wrist(h[0].landmarks[0].x*float(fbW)/std::max(fbH,1),
+                                      h[0].landmarks[0].y);
+                for(int f=0;f<4;++f){
+                    const glm::vec2 tipPoint(h[0].landmarks[tips[f]].x*float(fbW)/std::max(fbH,1),
+                                             h[0].landmarks[tips[f]].y);
+                    const glm::vec2 pipPoint(h[0].landmarks[pips[f]].x*float(fbW)/std::max(fbH,1),
+                                             h[0].landmarks[pips[f]].y);
+                    if(glm::length(tipPoint-wrist)>glm::length(pipPoint-wrist)+.035f) ++extended;
+                }
+            }
+            debugGesture=validInteractionHand?std::to_string(extended)+" FINGERS":"NO HAND";
+            const int expected=std::min(danceStep+1,3);
+            if(validInteractionHand&&extended==expected){
+                if(stableFingerCount!=extended){stableFingerCount=extended; stableGestureSince=now;}
+                if(std::chrono::duration<float>(now-stableGestureSince).count()>=.58f){
+                    ++danceStep; stableFingerCount=0; stableGestureSince={};
+                    gestureFeedbackUntil=now+std::chrono::milliseconds(650);
+                    if(danceStep>=3){stage=Stage::MissionComplete; stageStart=now;}
+                }
+            }else{stableFingerCount=0; stableGestureSince={};}
+        }
+        if(stage==Stage::MissionComplete && keyEdge(GLFW_KEY_ENTER)){
+            stage=Stage::Lamp; stageStart=now; moneyScore=0; danceStep=0;
+            moneyObjects.clear(); collectBursts.clear();
+            for(auto& rub:rubStates) resetRubState(rub);
+        }
 
         // ---- Lamp transform, bounds and shadow pass -------------------------
-        const bool lampVisible=(stage==Stage::Lamp||stage==Stage::Choices||stage==Stage::Chosen);
+        const bool lampVisible=(stage==Stage::Lamp||stage==Stage::Choices);
         glm::mat4 model(1.0f), lightVP(1.0f);
         glm::vec3 lampCenter(0.0f); float lampRadius=0.5f, shadowWorldTexel=0.002f;
         if(lampVisible){
             if(turntableOn) turntableAngle+=dt*0.6f;
-            const float s=modelScale*.80f*lampScale;
-            model=glm::translate(model,glm::vec3(lampPos.x,lampPos.y,0.0f));
-            model=glm::rotate(model,lampAngle,glm::vec3(0,0,1));
-            model=glm::rotate(model,lampYaw*0.65f,glm::vec3(0,1,0));
-            model=glm::rotate(model,lampPitch*0.65f,glm::vec3(1,0,0));
-            model=glm::rotate(model,glm::radians(-12.0f)+turntableAngle,glm::vec3(0,1,0));
-            model=glm::scale(model,glm::vec3(s));
-            model=glm::translate(model,-modelCenter);
+            model=buildLampModel();
 
             lampCenter=glm::vec3(model*glm::vec4(modelCenter,1.0f));
+            const float s=markerAnchored?modelScale*(.12f/1.15f)*lampScale:modelScale*.80f*lampScale;
             lampRadius=0.5f*glm::length(modelHi-modelLo)*s;
-            // Lowest point of the oriented bounding box = where the ground plane sits.
-            float minY=1e9f;
-            for(int c=0;c<8;++c){
-                const glm::vec3 corner((c&1)?modelHi.x:modelLo.x,(c&2)?modelHi.y:modelLo.y,(c&4)?modelHi.z:modelLo.z);
-                minY=std::min(minY,(model*glm::vec4(corner,1.0f)).y);
+            if(markerAnchored){
+                floorY=lampPos.y; // the marker plane is the real-world ground plane
+                floorInit=true;
+            }else{
+                float minY=1e9f;
+                for(int c=0;c<8;++c){
+                    const glm::vec3 corner((c&1)?modelHi.x:modelLo.x,
+                        (c&2)?modelHi.y:modelLo.y,(c&4)?modelHi.z:modelLo.z);
+                    minY=std::min(minY,(model*glm::vec4(corner,1.0f)).y);
+                }
+                if(!floorInit){ floorY=minY; floorInit=true; }
+                floorY+=((minY-0.004f)-floorY)*std::min(1.0f,dt*10.0f);
             }
-            if(!floorInit){ floorY=minY; floorInit=true; }
-            floorY+=((minY-0.004f)-floorY)*std::min(1.0f,dt*10.0f);
 
-            const float ext=lampRadius*2.4f;
-            const glm::mat4 lightView=glm::lookAt(lampCenter+KEY_DIR*8.0f,lampCenter,glm::vec3(0,1,0));
-            lightVP=glm::ortho(-ext,ext,-ext,ext,2.0f,16.0f)*lightView;
+            // Keep the shadow camera and clipping distances proportional to the
+            // object so the small real-world lamp retains useful shadow depth.
+            const float ext=std::max(lampRadius*3.2f,0.01f);
+            const float lightDistance=std::max(lampRadius*6.0f,0.06f);
+            const float nearPlane=std::max(lampRadius*0.1f,0.001f);
+            const float farPlane=std::max(lampRadius*12.0f,nearPlane+0.02f);
+            const glm::mat4 lightView=glm::lookAt(
+                lampCenter+KEY_DIR*lightDistance,lampCenter,glm::vec3(0,1,0));
+            lightVP=glm::ortho(-ext,ext,-ext,ext,nearPlane,farPlane)*lightView;
             shadowWorldTexel=2.0f*ext/float(SHADOW_SIZE);
 
             if(shadowsEnabled){
@@ -1276,7 +2280,36 @@ int main(){
         }
 
         if(stage==Stage::Smoke){
-            glDisable(GL_DEPTH_TEST); drawSmoke(secondsSince(stageStart)); glEnable(GL_DEPTH_TEST);
+            glDisable(GL_DEPTH_TEST);
+            drawSmoke(secondsSince(stageStart),smokeOriginNdc,fbW>0?float(fbH)/float(fbW):.5625f);
+            glEnable(GL_DEPTH_TEST);
+        }
+        if(stage==Stage::TheRichLife || stage==Stage::TheCoolLife || stage==Stage::MissionComplete){
+            drawMissionPlaceholder(chosenMission,secondsSince(stageStart));
+            if(chosenMission==MissionId::TheRichLife){
+                glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+                for(const auto& burst:collectBursts){
+                    const float x=burst.uv.x*2.0f-1.0f, y=1.0f-burst.uv.y*2.0f;
+                    const float radius=.018f+burst.age*.18f, alpha=1.0f-burst.age/.45f;
+                    rect(x-radius,y-radius,radius*2,radius*2,glm::vec4(1.0f,.82f,.18f,alpha));
+                    rect(x-radius*.45f,y-radius*.45f,radius*.9f,radius*.9f,glm::vec4(1.0f,1.0f,.78f,alpha));
+                }
+                glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
+            }else if(now<gestureFeedbackUntil){
+                glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+                const float pulse=.10f+.04f*std::sin(secondsSince(gestureFeedbackUntil-std::chrono::milliseconds(650))*18.0f);
+                rect(-.34f,.10f,.68f,.20f,glm::vec4(.38f,.10f,.8f,.72f));
+                drawCenteredText("NICE MOVE!",0.0f,.20f,.012f,glm::vec4(1,1,1,1));
+                rect(-.34f,.095f,.68f,pulse,glm::vec4(.42f,.94f,.84f,.95f));
+                glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
+            }
+        }
+        if(stage==Stage::MissionComplete){
+            glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+            rect(-.70f,-.22f,1.40f,.44f,glm::vec4(.015f,.01f,.03f,.88f));
+            drawCenteredText("MISSION COMPLETE",0.0f,.08f,.016f,glm::vec4(1.0f,.9f,.48f,1));
+            drawCenteredText("PRESS ENTER TO PLAY AGAIN",0.0f,-.08f,.008f,glm::vec4(1,1,1,1));
+            glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
         }
 
         if(lampVisible){
@@ -1308,7 +2341,7 @@ int main(){
             glUniformMatrix4fv(modelProgram("view"),1,GL_FALSE,glm::value_ptr(view));
             glUniformMatrix4fv(modelProgram("projection"),1,GL_FALSE,glm::value_ptr(projection));
             glUniformMatrix4fv(modelProgram("lightVP"),1,GL_FALSE,glm::value_ptr(lightVP));
-            glUniform3f(modelProgram("cameraPos"),0,0,3.2f);
+            glUniform3fv(modelProgram("cameraPos"),1,glm::value_ptr(cameraPosition));
             glUniform3fv(modelProgram("keyDir"),1,glm::value_ptr(KEY_DIR));
             glUniform3fv(modelProgram("fillDir"),1,glm::value_ptr(FILL_DIR));
             glUniform3fv(modelProgram("rimDir"),1,glm::value_ptr(RIM_DIR));
@@ -1369,28 +2402,132 @@ int main(){
             glActiveTexture(GL_TEXTURE0);
         }
 
-        if(stage==Stage::Choices||stage==Stage::Chosen){
-            glDisable(GL_DEPTH_TEST); drawChoices();
-            // Cursor dots show the two independently tracked hands.
-            for(int i=0;i<2;++i) if(h[i].present){
-                float x=h[i].x*2-1, y=1-h[i].y*2;
-                rect(x-.012f,y-.012f,.024f,.024f,
-                     h[i].pinch?glm::vec4(1,.82f,.3f,1):glm::vec4(.2f,.9f,1,1));
+        const bool occlusionFresh=handMaskReady &&
+            std::chrono::duration<float>(now-occlusionReceived).count()<0.25f;
+        const int64_t netNow=networkNowMs();
+        const auto recent=[&](const std::atomic<int64_t>& stamp,int64_t ageMs){
+            const int64_t seen=stamp.load(); return seen>0 && netNow-seen<ageMs;
+        };
+        const bool cameraConnected=recent(lastCameraDataMs,1500);
+        const bool handsConnected=recent(lastHandDataMs,1500);
+        const bool maskConnected=recent(lastOcclusionDataMs,2000);
+        if(lampVisible && cameraReady && occlusionFresh && fbW>0 && fbH>0){
+            if(!handOcclusionDepthFbo) glGenFramebuffers(1,&handOcclusionDepthFbo);
+            if(handDepthW!=static_cast<GLuint>(fbW) || handDepthH!=static_cast<GLuint>(fbH)){
+                glBindTexture(GL_TEXTURE_2D,virtualDepthTexture);
+                glTexImage2D(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT32F,fbW,fbH,0,
+                             GL_DEPTH_COMPONENT,GL_FLOAT,nullptr);
+                glBindFramebuffer(GL_FRAMEBUFFER,handOcclusionDepthFbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,
+                                       GL_TEXTURE_2D,virtualDepthTexture,0);
+                glDrawBuffer(GL_NONE); glReadBuffer(GL_NONE);
+                if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)
+                    std::cerr<<"Hand occlusion depth framebuffer incomplete\n";
+                glBindFramebuffer(GL_FRAMEBUFFER,0);
+                handDepthW=static_cast<GLuint>(fbW); handDepthH=static_cast<GLuint>(fbH);
             }
-            glEnable(GL_DEPTH_TEST);
+            // Render a single-sample camera-space depth map for the lamp. This
+            // avoids relying on implementation-specific multisample depth resolves.
+            glBindFramebuffer(GL_FRAMEBUFFER,handOcclusionDepthFbo);
+            glViewport(0,0,fbW,fbH); glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE);
+            glClearDepth(1.0); glClear(GL_DEPTH_BUFFER_BIT);
+            glUseProgram(occlusionDepthProgram);
+            glUniformMatrix4fv(glGetUniformLocation(occlusionDepthProgram,"model"),1,
+                               GL_FALSE,glm::value_ptr(model));
+            glUniformMatrix4fv(glGetUniformLocation(occlusionDepthProgram,"view"),1,
+                               GL_FALSE,glm::value_ptr(view));
+            glUniformMatrix4fv(glGetUniformLocation(occlusionDepthProgram,"projection"),1,
+                               GL_FALSE,glm::value_ptr(projection));
+            for(const Mesh& mesh:meshes){
+                if(mesh.alphaMode==2) continue;
+                glBindVertexArray(mesh.vao); glDrawArrays(GL_TRIANGLES,0,mesh.count);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER,0); glViewport(0,0,fbW,fbH);
+            glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glDisable(GL_BLEND);
+            glUseProgram(handOcclusionProgram);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,bgTexture);
+            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,handMaskTexture);
+            glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D,virtualDepthTexture);
+            glUniform1i(glGetUniformLocation(handOcclusionProgram,"cameraTex"),0);
+            glUniform1i(glGetUniformLocation(handOcclusionProgram,"handMaskTex"),1);
+            glUniform1i(glGetUniformLocation(handOcclusionProgram,"virtualDepthTex"),2);
+            glUniform1f(glGetUniformLocation(handOcclusionProgram,"handDepth0"),occlusionDepth0);
+            glUniform1f(glGetUniformLocation(handOcclusionProgram,"handDepth1"),occlusionDepth1);
+            glUniform1f(glGetUniformLocation(handOcclusionProgram,"nearPlane"),markerAnchored?0.01f:0.05f);
+            glUniform1f(glGetUniformLocation(handOcclusionProgram,"farPlane"),markerAnchored?10.0f:50.0f);
+            glUniform1i(glGetUniformLocation(handOcclusionProgram,"debugMask"),showHandMaskDebug?1:0);
+            glBindVertexArray(bgVao); glDrawArrays(GL_TRIANGLES,0,6);
+            glDepthMask(GL_TRUE); glEnable(GL_DEPTH_TEST); glActiveTexture(GL_TEXTURE0);
         }
 
-        if(stage==Stage::WaitingForSnap){
-            glfwSetWindowTitle(window,"The Wish Gone Wrong | Show both hands and SNAP (or press SPACE)");
-        }else if(stage==Stage::Smoke){
-            glfwSetWindowTitle(window,"The Wish Gone Wrong | A wish is materializing...");
-        }else if(stage==Stage::Lamp){
-            glfwSetWindowTitle(window,"The Wish Gone Wrong | Pinch to grab, move to rotate, rub near the lamp");
-        }else if(stage==Stage::Choices){
-            glfwSetWindowTitle(window,"The Wish Gone Wrong | Pinch option 1 or 2");
-        }else{
-            glfwSetWindowTitle(window,chosenWish.c_str());
+        drawNetworkStatus(cameraConnected,handsConnected,maskConnected);
+
+        if(stage==Stage::Choices||stage==Stage::TheRichLife||stage==Stage::TheCoolLife){
+            glDisable(GL_DEPTH_TEST);
+            if(stage==Stage::Choices) drawChoices();
+            glEnable(GL_DEPTH_TEST);
         }
+        const float pixelAspect=fbW>0?float(fbH)/float(fbW):0.5625f;
+        if(handDebugMode)
+            drawHandCursor(0,handCursors[0],now,true,pixelAspect);
+        if(handDebugMode){
+            glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+            if(markerRegionActive) for(const auto& corner:smoothedMarkerCorners){
+                const float x=corner.x*2.0f-1.0f,y=1.0f-corner.y*2.0f;
+                rect(x-.009f,y-.009f,.018f,.018f,glm::vec4(.15f,.9f,.65f,.9f));
+            }
+            for(int i=0;i<2;++i) if(h[i].present){
+                const glm::vec2 tip(h[i].indexTipX,h[i].indexTipY);
+                const bool onMarker=markerRegionActive&&pointInMarkerQuad(tip,smoothedMarkerCorners);
+                for(const auto& landmark:h[i].landmarks){
+                    const float lx=landmark.x*2.0f-1.0f,ly=1.0f-landmark.y*2.0f;
+                    rect(lx-.0035f*pixelAspect,ly-.0035f,.007f*pixelAspect,.007f,
+                         glm::vec4(.25f,.92f,.56f,.9f));
+                }
+                const float x=tip.x*2.0f-1.0f,y=1.0f-tip.y*2.0f;
+                rect(x-.012f*pixelAspect,y-.012f,.024f*pixelAspect,.024f,
+                     onMarker?glm::vec4(1.0f,.78f,.12f,1.0f):glm::vec4(.1f,.85f,1.0f,.9f));
+                rect(x-.006f*pixelAspect,y-.006f,.012f*pixelAspect,.012f,
+                     glm::vec4(.05f,.04f,.02f,1.0f));
+            }
+            glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
+        }
+
+        std::string title="The Wish Gone Wrong | ";
+        if(stage==Stage::Lamp) title+="Rub the physical ArUco marker with one index finger";
+        else if(stage==Stage::Smoke) title+="A wish is materializing...";
+        else if(stage==Stage::Choices) title+="Press 1 for Rich or 2 for Cool";
+        else if(stage==Stage::TheRichLife) title+="Rich mission | score "+std::to_string(moneyScore)+" / 12";
+        else if(stage==Stage::TheCoolLife) title+="Disco mission | next gesture "+std::to_string(std::min(danceStep+1,3));
+        else title+="Mission complete | ENTER to play again";
+        title+=" | ";
+        if(!anchoringEnabled) title+="anchor OFF";
+        else if(!haveFilteredPose) title+="waiting for marker (fixed fallback)";
+        else if(markerVisible && arPose.source==2) title+="anchored via chessboard (marker hidden)";
+        else if(markerVisible && arPose.source==3) title+="pose held briefly";
+        else if(markerVisible) title+="anchored";
+        else title+="marker lost, holding pose";
+        if(occlusionFresh){
+            title+=" | hand mask "+std::to_string(handMaskPixels)+"px "+
+                std::to_string(occlusionDepth0).substr(0,4)+"/"+
+                std::to_string(occlusionDepth1).substr(0,4)+"m";
+        }else title+=" | waiting for hand mask";
+        title+=" | PHONE VIDEO "+std::string(cameraConnected?"CONNECTED":"WAITING");
+        title+=" | HAND DATA "+std::string(handsConnected?"CONNECTED":"WAITING");
+        title+=" | OCCLUSION "+std::string(maskConnected?"CONNECTED":"WAITING");
+        title+=handDebugMode?" | HAND DEBUG ON":" | D: hand debug";
+        if(handDebugMode) title+=markerRegionActive?" | MARKER REGION READY":" | MARKER REGION LOST";
+        if(handDebugMode){
+            title+=" | CONF "+std::to_string(h[0].confidence).substr(0,4);
+            title+=" | TIP "+std::to_string(h[0].indexTipX).substr(0,4)+","+
+                std::to_string(h[0].indexTipY).substr(0,4);
+            title+=" | GESTURE "+debugGesture;
+            title+=" | HIT "+std::string(collisionTouched?"YES":"NO");
+            title+=" | RUB "+std::to_string(rubStates[0].reversals);
+        }
+        title+=showHandMaskDebug?" | O mask debug ON":" | O mask debug OFF";
+        title+=" | M anchor, R reset";
+        glfwSetWindowTitle(window,title.c_str());
 
         glfwSwapBuffers(window);
     }
@@ -1402,18 +2539,35 @@ int main(){
     if(listenFd>=0) shutdown(listenFd,SHUT_RDWR);
     const int hfd=handSocketFd.load();
     if(hfd>=0) shutdown(hfd,SHUT_RDWR);
+    const int mfd=markerSocketFd.load();
+    if(mfd>=0) shutdown(mfd,SHUT_RDWR);
+    const int ofd=occlusionClientFd.load();
+    if(ofd>=0) shutdown(ofd,SHUT_RDWR);
+    const int olfd=occlusionListenFd.load();
+    if(olfd>=0) shutdown(olfd,SHUT_RDWR);
+    const int dfd=discoverySocketFd.load();
+    if(dfd>=0) shutdown(dfd,SHUT_RDWR);
     if(cameraThread.joinable()) cameraThread.join();
     if(handThread.joinable()) handThread.join();
+    if(markerThread.joinable()) markerThread.join();
+    if(occlusionThread.joinable()) occlusionThread.join();
+    if(discoveryThread.joinable()) discoveryThread.join();
+    audio.stop();
     for(const Mesh& mesh:meshes){ glDeleteVertexArrays(1,&mesh.vao); glDeleteBuffers(1,&mesh.vbo); }
     for(GLuint texture:ownedMaterialTextures) glDeleteTextures(1,&texture);
     glDeleteTextures(1,&ibl.env); glDeleteTextures(1,&ibl.irradiance);
     glDeleteTextures(1,&ibl.prefilter); glDeleteTextures(1,&ibl.brdf);
     glDeleteTextures(1,&shadowTex); glDeleteFramebuffers(1,&shadowFbo);
-    glDeleteTextures(1,&bgTexture);
+    glDeleteTextures(1,&bgTexture); glDeleteTextures(1,&handMaskTexture);
+    glDeleteTextures(1,&virtualDepthTexture);
+    if(handOcclusionDepthFbo) glDeleteFramebuffers(1,&handOcclusionDepthFbo);
     glDeleteVertexArrays(1,&bgVao); glDeleteBuffers(1,&bgVbo);
     glDeleteVertexArrays(1,&flatVao); glDeleteBuffers(1,&flatVbo);
+    glDeleteVertexArrays(1,&smokeVao); glDeleteBuffers(1,&smokeQuadVbo); glDeleteBuffers(1,&smokeInstancesVbo);
     glDeleteVertexArrays(1,&emptyVao);
-    glDeleteProgram(bgProgram); glDeleteProgram(flatProgram);
+    glDeleteProgram(bgProgram); glDeleteProgram(handOcclusionProgram);
+    glDeleteProgram(occlusionDepthProgram); glDeleteProgram(flatProgram);
+    glDeleteProgram(smokeProgram);
     glDeleteProgram(modelProgram.id); glDeleteProgram(depthProgram.id); glDeleteProgram(floorProgram.id);
     glfwDestroyWindow(window);
     glfwTerminate();

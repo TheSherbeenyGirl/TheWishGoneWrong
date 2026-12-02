@@ -1,27 +1,20 @@
 # The Wish Gone Wrong — Android Camera + Hand Interaction Rebuild
 
-This is a clean interaction prototype for the existing Ubuntu / C++ OpenGL project.
+This is an interactive AR prototype for the existing Ubuntu / C++ OpenGL project.
 
 ## What this version implements
 
 - Android phone camera streamed over the same Wi-Fi using the **IP Webcam** Android app.
-- Python reads the phone's MJPEG stream and mirrors it for a natural selfie view.
-- MediaPipe tracks up to two hands, assigns stable screen-left / screen-right slots, and detects:
-  - thumb-index pinch (grab / click)
-  - a thumb-middle contact followed by quick release (snap approximation)
+- Python reads the phone's MJPEG stream in its normal, unmirrored orientation.
+- MediaPipe tracks one hand. The index fingertip drives interactions; confidence-gated landmarks use adaptive One Euro filtering.
 - Video frames travel to C++ over length-prefixed TCP, avoiding oversized UDP JPEG datagrams.
 - Hand/gesture data travels to C++ over UDP using one documented packet format.
-- C++ displays the camera, animates smoke after a snap, loads `assets/models/lamp.glb`, lets a pinching hand move it, and uses two pinching hands to rotate / scale it.
-- An open hand rubbing back-and-forth near the lamp reveals two clickable cards. Pinch a card to select it.
+- C++ displays the camera and the textured `assets/models/lamp.glb`. Rubbing the physical ArUco marker triggers a cinematic smoke reveal and the wish choices.
+- The Rich mission is a hand-touch money collection game. The Cool mission asks for one, two, then three extended fingers.
 
 ## Important limitations (honest)
 
-This is a webcam-based interaction prototype, not full 6-DoF physical tracking:
-- The phone camera gives 2D hand positions. The lamp can move across the image and rotate/scale, but true physical depth and perspective-accurate grasping require depth estimation / calibration.
-- The snap is inferred from thumb-middle finger contact and quick release; it is not microphone-based sound detection.
-- The rubbing gesture is inferred from repeated horizontal direction changes near the lamp.
-- The two wish cards are placeholders for the two scene/game branches.
-- The renderer uses a simple gold lighting material for the imported GLB. It does not yet preserve the original GLB PBR texture maps.
+This uses a phone RGB camera, not a depth camera. Marker-relative rubbing and screen-space money collisions are 2D interactions; phone and camera placement affect tracking quality. The mission backdrops are lightweight OpenGL scenes. Live phone tracking and collision quality still need to be checked with the intended phone and marker setup.
 
 ## 1. Keep your existing dependencies and lamp asset
 
@@ -39,13 +32,15 @@ Do not delete your existing `build/`, `.venv/`, or asset files.
 1. Install **IP Webcam** on Android.
 2. Connect the phone and laptop to the same Wi-Fi network.
 3. Open IP Webcam and choose **Start server**.
-4. The app shows a local address, for example `http://192.168.1.42:8080`.
-5. Open `python/phone_sender.py` and change:
-   `PHONE_STREAM_URL = "http://192.168.1.100:8080/video"`
-   to your phone's actual stream URL, usually `http://PHONE_IP:8080/video`.
+4. The app serves its video stream on the local network (normally port `8080`).
+5. Start `python/phone_sender.py`; it searches the connected IPv4 subnet for the
+   phone's `/video` MJPEG endpoint. No phone or laptop address needs to be edited.
 6. Keep the phone screen awake and leave the IP Webcam server running.
 
-If the stream does not open, first test the URL in Firefox on the laptop. Do not guess the IP address.
+If Wi-Fi client isolation blocks automatic discovery, set
+`TWGW_PHONE_STREAM_URL=http://PHONE_IP:8080/video` for that run. If the phone's
+HTTP port was changed, set `TWGW_PHONE_CAMERA_PORT` to the new port. These
+overrides are optional and are not stored in the project.
 
 ## 3. Python environment
 
@@ -98,39 +93,60 @@ source .venv/bin/activate
 python python/phone_sender.py
 ```
 
-The Python preview window should show the phone feed and both detected hands. The OpenGL window should show the same phone feed.
+The Python preview shows the phone feed, the tracked hand landmarks, fingertip, and marker status. The OpenGL window shows the same camera feed.
+
+The renderer listens on all laptop network interfaces. Default ports are
+centralized in `include/network_config.h` and `python/network_config.py`; optional
+overrides are `TWGW_DISCOVERY_PORT` (5010), `TWGW_CAMERA_PORT` (5006),
+`TWGW_HANDS_PORT` (5005), `TWGW_MARKER_PORT` (5007), and
+`TWGW_OCCLUSION_PORT` (5008). Set a port override in both process environments
+if a port conflict requires it. `TWGW_RENDERER_HOST` bypasses laptop discovery
+for an intentional fixed-host setup; normally leave it unset.
+
+The renderer title reports whether fresh phone video, hand packets, and hand
+mask/depth packets are arriving. The sender terminal and preview show the
+separately discovered phone stream and laptop renderer address. TCP channels
+retry after a connection drop. UDP discovery needs both devices on a LAN that
+allows broadcast; the sender also probes loopback for the common case where it
+runs on the laptop itself.
 
 ## 6. Interaction test
 
-1. Show both hands to the camera.
-2. Snap: touch thumb to middle finger, then quickly release. Smoke appears, then the lamp.
-3. Grab: pinch thumb + index finger while your hand is over the lamp; move your hand.
-4. Rotate / scale: pinch with both hands and change the angle / distance between them.
-5. Rub: release the pinch, place an open hand near the lamp, and move left-right-left-right several times.
-6. Click: when the two cards appear, move a hand over a card and pinch.
+1. Show one hand clearly to the phone camera and place the index fingertip over the physical ArUco marker.
+2. Rub left and right across the marker several times. A smoke transition plays, then the Rich and Cool choices appear.
+3. Press `1` for Rich or `2` for Cool. The hand is not used to select menus.
+4. Rich: touch the flying money with the index fingertip or nearby hand area. Collect 12 to complete the mission.
+5. Cool: hold one, then two, then three fingers extended, in order. Each gesture must remain steady briefly before it advances.
+6. Press `Enter` after mission completion to return to marker rubbing. Press `D` at any time to show landmarks, fingertip, confidence, detected gesture, marker corners, rub progress, and collection status.
 
 ## Network protocol (Python and C++ must match)
 
-- Camera: TCP port `5006`, each frame is `4-byte big-endian JPEG length + JPEG bytes`.
-- Hands: UDP port `5005`.
-- Packet:
-  `H1|sequence|present,x,y,pinch,snap|present,x,y,pinch,snap`
-- `x` and `y` are normalized camera coordinates from 0 to 1.
-- Hand slots are sorted by horizontal screen position after the preview is mirrored.
+- Discovery: UDP port `5010`; Python broadcasts `TWGW_DISCOVER_V1`, and the
+  renderer replies with its TCP/UDP ports. The response source address is the
+  laptop address; it is never treated as the phone camera address.
+- Phone camera: Android IP Webcam HTTP MJPEG on port `8080` by default, found by
+  scanning the laptop's directly connected IPv4 subnet.
+- Camera frames: TCP port `5006`, each frame is `4-byte big-endian JPEG length`
+  followed by JPEG bytes.
+- Hand landmarks/confidence: UDP port `5005`, binary `H2PK` packets with two
+  256-byte records (the game uses the first, one-hand record). Total datagram size is 520 bytes.
+- Marker pose: UDP port `5007`, binary `ARUC` packets.
+- Hand mask/depth: TCP port `5008`, length-prefixed `HOCC` packets.
 
 ## Troubleshooting
 
-- **Phone stream unavailable:** confirm both devices are on the same Wi-Fi and open the exact stream URL in the laptop browser.
-- **Black camera in C++:** start the C++ app before the Python sender; check that TCP 5006 is not occupied.
-- **No hands:** increase light, keep both hands fully inside frame, and check the Python preview.
-- **Snap too sensitive / not sensitive enough:** tune `SNAP_CONTACT_DISTANCE`, `SNAP_RELEASE_DISTANCE`, and `SNAP_MAX_GAP_SECONDS` in `phone_sender.py`.
+- **Phone stream unavailable:** confirm IP Webcam is running, both devices share a LAN, and the access point permits device-to-device traffic. For a nonstandard camera port or network isolation, use the environment overrides above.
+- **Renderer not found:** start `model_viewer`, allow UDP discovery and the configured stream ports through the laptop firewall, and confirm the sender and laptop share a LAN. The normal Ubuntu workflow discovers over loopback.
+- **No hands:** improve lighting, keep one hand and its index fingertip inside frame, and check the confidence readout in hand debug mode.
+- **Marker rubbing does not activate:** confirm the printed marker is ID 0 from the 4x4_50 dictionary and move the fingertip across it several times rather than holding it still.
+- **Missing audio:** the renderer reports each missing WAV path at startup. The expected files are `assets/audio/01_magic_whoosh.wav`, `assets/audio/02_magic_poof.wav`, and `assets/audio/03_magic_reveal.wav`.
 - **Lamp appears sideways:** the GLB's local axis differs from the current default model rotation. The rotation is deliberately centralized in `model_viewer.cpp`; tune the `glm::rotate(... -12 degrees ...)` line after checking the model's actual orientation.
 - **Port already in use:** stop the old sender/renderer with Ctrl+C and close any old app instances before restarting.
 
 ## Next engineering steps after this prototype works
 
 1. Verify phone stream latency and camera orientation on the actual Android device.
-2. Improve snap/rub gesture calibration using a short on-screen debug panel.
+2. Tune marker-rub thresholds and mission difficulty during live phone testing.
 3. Add depth estimation / hand segmentation so the real hand can occlude the virtual lamp correctly.
-4. Replace the two placeholder wish cards with actual scene branches and mini-games.
-5. Add GLB PBR material support and a more realistic volumetric smoke effect.
+4. Replace the lightweight mission backdrops with complete wish scenes.
+5. Test interaction alignment and audio playback on the target phone and laptop.

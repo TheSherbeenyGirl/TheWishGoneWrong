@@ -10,6 +10,7 @@ find_package(glfw3 REQUIRED)
 find_package(glm REQUIRED)
 find_package(assimp REQUIRED)
 find_package(OpenCV REQUIRED)
+find_package(ALSA REQUIRED)
 
 add_executable(TheWishGoneWrong
     src/main.cpp
@@ -47,4 +48,5 @@ target_link_libraries(model_viewer PRIVATE
     glm::glm
     assimp::assimp
     ${OpenCV_LIBS}
+    ALSA::ALSA
 )
