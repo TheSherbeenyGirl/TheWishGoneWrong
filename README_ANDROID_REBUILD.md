@@ -9,23 +9,20 @@ This is an interactive AR prototype for the existing Ubuntu / C++ OpenGL project
 - MediaPipe tracks one hand. The index fingertip drives interactions; confidence-gated landmarks use adaptive One Euro filtering.
 - Video frames travel to C++ over length-prefixed TCP, avoiding oversized UDP JPEG datagrams.
 - Hand/gesture data travels to C++ over UDP using one documented packet format.
-- C++ displays the camera and the textured `assets/models/lamp.glb`. Rubbing the physical ArUco marker triggers a cinematic smoke reveal and the wish choices.
+- C++ displays the camera and the textured `assets/models/lamp.glb`. A finger snap makes the lamp appear on the printed ArUco marker; covering it with your hand releases smoke that fills the screen, then the two wishes appear.
 - The Rich mission is a hand-touch money collection game. The Cool mission asks for one, two, then three extended fingers.
 
 ## Important limitations (honest)
 
-This uses a phone RGB camera, not a depth camera. Marker-relative rubbing and screen-space money collisions are 2D interactions; phone and camera placement affect tracking quality. The mission backdrops are lightweight OpenGL scenes. Live phone tracking and collision quality still need to be checked with the intended phone and marker setup.
+This uses a phone RGB camera, not a depth camera. Hand-over-marker detection and screen-space money collisions are 2D interactions; phone and camera placement affect tracking quality. The mission backdrops are lightweight OpenGL scenes. Live phone tracking and collision quality still need to be checked with the intended phone and marker setup.
 
-## 1. Keep your existing dependencies and lamp asset
+## 1. Project layout
 
-From your existing repo, keep:
-- your existing CMakeLists.txt and GLAD setup
-- `assets/models/lamp.glb`
-
-Copy this package's `src/model_viewer.cpp` over your current `src/model_viewer.cpp`.
-Copy `python/phone_sender.py` and `python/requirements-phone.txt` into your repo's `python/` folder.
-
-Do not delete your existing `build/`, `.venv/`, or asset files.
+- `src/model_viewer.cpp` – the renderer and the whole story flow
+- `python/phone_sender.py` – phone video, hand tracking and marker pose
+- `assets/models/lamp.glb` – the lamp
+- `assets/audio/1.wav` – the audio played while the smoke covers the screen
+  (not added yet; until it exists the smoke holds silently for 3 seconds)
 
 ## 2. Android phone setup
 
@@ -112,12 +109,20 @@ runs on the laptop itself.
 
 ## 6. Interaction test
 
-1. Show one hand clearly to the phone camera and place the index fingertip over the physical ArUco marker.
-2. Rub left and right across the marker several times. A smoke transition plays, then the Rich and Cool choices appear.
-3. Press `1` for Rich or `2` for Cool. The hand is not used to select menus.
+1. **Snap.** Snap your fingers. The laptop microphone listens for the click,
+   and the camera also watches for a thumb + middle finger pinch that springs
+   open. Either one makes the lamp appear on the marker. (`Space` = test snap.)
+   If snaps are missed or claps trigger it, set `TWGW_SNAP_THRESHOLD`
+   (default `0.03`; lower = more sensitive). `D` shows the live mic level.
+2. **Cover the lamp.** Hold your hand over the marker (the lamp) for half a
+   second. Smoke pours out of the spout, fills the screen, and stays while
+   `assets/audio/1.wav` plays. (`C` = test cover; `D` shows cover %.)
+3. **Choose a wish.** When the smoke clears, two boxes appear:
+   1. I want to be cool, 2. I want to be rich. Rest your hand on one until
+   its bar fills (about 1 second). (`1` / `2` = test choice.)
 4. Rich: touch the flying money with the index fingertip or nearby hand area. Collect 12 to complete the mission.
 5. Cool: hold one, then two, then three fingers extended, in order. Each gesture must remain steady briefly before it advances.
-6. Press `Enter` after mission completion to return to marker rubbing. Press `D` at any time to show landmarks, fingertip, confidence, detected gesture, marker corners, rub progress, and collection status.
+6. Press `Enter` after mission completion to start again from the snap. Press `D` at any time to show landmarks, fingertip, confidence, detected gesture, marker corners, cover %, mic level, and collection status.
 
 ## Network protocol (Python and C++ must match)
 
@@ -138,15 +143,15 @@ runs on the laptop itself.
 - **Phone stream unavailable:** confirm IP Webcam is running, both devices share a LAN, and the access point permits device-to-device traffic. For a nonstandard camera port or network isolation, use the environment overrides above.
 - **Renderer not found:** start `model_viewer`, allow UDP discovery and the configured stream ports through the laptop firewall, and confirm the sender and laptop share a LAN. The normal Ubuntu workflow discovers over loopback.
 - **No hands:** improve lighting, keep one hand and its index fingertip inside frame, and check the confidence readout in hand debug mode.
-- **Marker rubbing does not activate:** confirm the printed marker is ID 0 from the 4x4_50 dictionary and move the fingertip across it several times rather than holding it still.
-- **Missing audio:** the renderer reports each missing WAV path at startup. The expected files are `assets/audio/01_magic_whoosh.wav`, `assets/audio/02_magic_poof.wav`, and `assets/audio/03_magic_reveal.wav`.
+- **Covering the lamp does not start the smoke:** confirm the printed marker is ID 0 from the 4x4_50 dictionary and was seen before you covered it; press `D` and check that COVER rises above 55%.
+- **Missing audio:** the renderer reports each missing WAV path at startup. The expected file is `assets/audio/1.wav` (PCM or float WAV, any sample rate).
 - **Lamp appears sideways:** the GLB's local axis differs from the current default model rotation. The rotation is deliberately centralized in `model_viewer.cpp`; tune the `glm::rotate(... -12 degrees ...)` line after checking the model's actual orientation.
 - **Port already in use:** stop the old sender/renderer with Ctrl+C and close any old app instances before restarting.
 
 ## Next engineering steps after this prototype works
 
 1. Verify phone stream latency and camera orientation on the actual Android device.
-2. Tune marker-rub thresholds and mission difficulty during live phone testing.
+2. Tune snap, cover and wish-dwell thresholds and mission difficulty during live phone testing.
 3. Add depth estimation / hand segmentation so the real hand can occlude the virtual lamp correctly.
 4. Replace the lightweight mission backdrops with complete wish scenes.
 5. Test interaction alignment and audio playback on the target phone and laptop.

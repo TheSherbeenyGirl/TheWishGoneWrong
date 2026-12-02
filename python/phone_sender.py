@@ -20,6 +20,7 @@ import struct
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -506,7 +507,13 @@ def main() -> None:
     last_board_pose = None
     last_board_corners = None
     last_board_pose_time = 0.0
-    camera_frame_count = 0
+    # The chessboard search takes 15 ms when a board is visible but 120-160 ms
+    # when there is none, so it runs on its own thread and never holds up the
+    # video. When it keeps failing it backs off to about once a second.
+    board_executor = ThreadPoolExecutor(max_workers=1)
+    board_job = None          # (future, marker pose of the same frame, frame time)
+    board_misses = 0
+    next_board_try = 0.0
     depth_histories = [deque(maxlen=5), deque(maxlen=5)]
     smoothed_hand_depths = [None, None]
     last_depth_seen = [0.0, 0.0]
@@ -549,31 +556,35 @@ def main() -> None:
                                       cv2.INTER_LINEAR)
 
                 now = time.monotonic()
-                # Keep ArUco detection full-rate. Chessboard search is expensive,
-                # so run it at 10 Hz only while learning the board/marker link or
-                # while the linked board must carry the hidden marker pose.
+                # ArUco detection stays full-rate on this thread.
                 marker_pose_raw = estimate_marker_pose(frame, detector, K)
-                camera_frame_count += 1
-                detect_board = camera_frame_count % 3 == 0 and (
+                want_board = (
                     (marker_pose_raw is not None and board_to_marker is None) or
                     (marker_pose_raw is None and board_to_marker is not None)
                 )
                 board_pose_raw = None
                 board_corners = None
-                if detect_board:
-                    board_pose_raw, board_pattern, board_corners = estimate_chessboard_pose(
-                        frame, K, board_pattern, previous_board_transform
-                    )
-                    if board_pose_raw is not None:
-                        last_board_pose = board_pose_raw
-                        last_board_corners = board_corners
-                        last_board_pose_time = now
-                    elif (last_board_pose is not None and
-                          now-last_board_pose_time<0.25):
-                        board_pose_raw = last_board_pose
-                        board_corners = last_board_corners
-                elif (board_to_marker is not None and marker_pose_raw is None and
-                      last_board_pose is not None and now-last_board_pose_time<0.25):
+                linked_marker_pose = None   # marker pose from the board result's frame
+                if board_job is not None and board_job[0].done():
+                    future, job_marker_pose, job_time = board_job
+                    board_job = None
+                    result_pose, board_pattern, result_corners = future.result()
+                    if result_pose is not None:
+                        board_misses = 0
+                        board_pose_raw, board_corners = result_pose, result_corners
+                        last_board_pose, last_board_corners = result_pose, result_corners
+                        last_board_pose_time = job_time
+                        linked_marker_pose = job_marker_pose
+                    else:
+                        board_misses += 1
+                        next_board_try = now + min(1.0, 0.1 * board_misses)
+                if want_board and board_job is None and now >= next_board_try:
+                    board_job = (board_executor.submit(
+                        estimate_chessboard_pose, frame.copy(), K, board_pattern,
+                        previous_board_transform), marker_pose_raw, now)
+                if (board_pose_raw is None and board_to_marker is not None and
+                        marker_pose_raw is None and last_board_pose is not None and
+                        now - last_board_pose_time < 0.25):
                     board_pose_raw = last_board_pose
                     board_corners = last_board_corners
                 board_transform = None
@@ -581,14 +592,17 @@ def main() -> None:
                     board_transform = _transform(*board_pose_raw)
                     previous_board_transform = board_transform
 
+                # Learn the board->marker link only from a board pose and a
+                # marker pose that came from the same camera frame.
+                if linked_marker_pose is not None and board_transform is not None:
+                    candidate = np.linalg.inv(board_transform) @ _transform(
+                        linked_marker_pose[0], linked_marker_pose[1]
+                    )
+                    board_to_marker = update_board_marker_transform(
+                        board_to_marker, candidate
+                    )
+
                 if marker_pose_raw is not None:
-                    if board_transform is not None:
-                        candidate = np.linalg.inv(board_transform) @ _transform(
-                            marker_pose_raw[0], marker_pose_raw[1]
-                        )
-                        board_to_marker = update_board_marker_transform(
-                            board_to_marker, candidate
-                        )
                     pose = marker_pose_raw
                     pose_source = 1  # directly detected ArUco
                     last_marker_pose = pose
@@ -832,6 +846,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        board_executor.shutdown(wait=False, cancel_futures=True)
         cap.release()
         hand_sock.close()
         camera_sock.close()

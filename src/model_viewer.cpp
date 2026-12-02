@@ -39,6 +39,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <alsa/asoundlib.h>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <array>
@@ -79,7 +81,18 @@ constexpr int PREF_SIZE = 128;
 constexpr int PREF_LEVELS = 6;
 constexpr int BRDF_SIZE = 256;
 constexpr float MARKER_RUB_GRACE_SECONDS = 0.45f;
-constexpr float SMOKE_DURATION_SECONDS = 4.5f;
+// Story flow timing (seconds) and thresholds.
+constexpr float LAMP_APPEAR_SECONDS = 0.7f;      // lamp grows in after the snap
+constexpr float COVER_ARM_SECONDS = 1.0f;        // lamp must be on screen this long first
+constexpr float COVER_HOLD_SECONDS = 0.5f;       // hand must stay over the marker this long
+constexpr float COVER_MIN_FRACTION = 0.55f;      // share of the marker the hand must hide
+constexpr float SMOKE_COVER_SECONDS = 1.8f;      // smoke grows from the spout to full screen
+constexpr float SMOKE_LAMP_HIDE_SECONDS = 1.4f;  // lamp is hidden once the smoke is this thick
+constexpr float SMOKE_MIN_HOLD_SECONDS = 3.0f;   // full-screen pause when audio 1 is missing
+constexpr float SMOKE_AFTER_AUDIO_SECONDS = 0.4f;
+constexpr float SMOKE_FADE_SECONDS = 1.2f;
+constexpr float WISH_DWELL_SECONDS = 1.2f;       // hand must rest on a wish box this long
+constexpr float GESTURE_SNAP_WINDOW_SECONDS = 0.35f;
 // This point was measured in the transformed mesh coordinates of the current
 // assets/models/lamp.glb, at the open end of its spout.
 const glm::vec3 LAMP_SPOUT_MODEL(0.0f, 7.9f, -5.4f);
@@ -598,8 +611,11 @@ struct Prog {
 };
 
 // ---------------------------------------------------------------- network ---
+// Camera frames are decoded on the receiver thread, so the render loop only
+// uploads ready RGB pixels and never waits on JPEG decoding.
 struct CameraFrame {
-    std::vector<unsigned char> bytes;
+    std::vector<unsigned char> rgb;
+    int width=0, height=0;
     uint64_t sequence = 0;
 };
 std::mutex frameMutex;
@@ -613,7 +629,8 @@ std::atomic<int64_t> lastMarkerDataMs{0};
 std::atomic<int64_t> lastOcclusionDataMs{0};
 std::atomic<int> discoverySocketFd{-1};
 struct OcclusionFrame {
-    std::vector<unsigned char> png;
+    std::vector<unsigned char> mask;   // decoded 8-bit hand mask, width*height
+    size_t maskPixels=0;
     uint32_t sequence=0;
     uint16_t width=0,height=0;
     float depth0=10.0f,depth1=10.0f;
@@ -693,10 +710,17 @@ void cameraServer(){
             std::vector<unsigned char> data(len);
             if(!recvAll(client,data.data(),len)) break;
             lastCameraDataMs.store(networkNowMs());
+            cv::Mat bgr=cv::imdecode(cv::Mat(1,static_cast<int>(data.size()),CV_8UC1,data.data()),cv::IMREAD_COLOR);
+            if(bgr.empty()) continue;
+            CameraFrame decoded;
+            decoded.width=bgr.cols; decoded.height=bgr.rows;
+            decoded.rgb.resize(static_cast<size_t>(bgr.cols)*bgr.rows*3);
+            cv::Mat rgb(bgr.rows,bgr.cols,CV_8UC3,decoded.rgb.data());
+            cv::cvtColor(bgr,rgb,cv::COLOR_BGR2RGB);
             {
                 std::lock_guard<std::mutex> lock(frameMutex);
-                latestFrame.bytes=std::move(data);
-                ++latestFrame.sequence;
+                decoded.sequence=latestFrame.sequence+1;
+                latestFrame=std::move(decoded);
             }
         }
         cameraClientFd.store(-1);
@@ -748,7 +772,11 @@ void occlusionServer(){
             OcclusionFrame frame;
             frame.sequence=sequence; frame.width=width; frame.height=height;
             frame.depth0=depth0; frame.depth1=depth1;
-            frame.png.assign(packet.begin()+24,packet.end());
+            cv::Mat png(1,static_cast<int>(pngLen),CV_8UC1,packet.data()+24);
+            cv::Mat mask=cv::imdecode(png,cv::IMREAD_GRAYSCALE);
+            if(mask.empty()||mask.cols!=width||mask.rows!=height||!mask.isContinuous()) continue;
+            frame.mask.assign(mask.data,mask.data+mask.total());
+            frame.maskPixels=static_cast<size_t>(cv::countNonZero(mask>32));
             frame.received=std::chrono::steady_clock::now();
             lastOcclusionDataMs.store(networkNowMs());
             std::lock_guard<std::mutex> lock(occlusionMutex);
@@ -1383,12 +1411,24 @@ const std::array<const char*,7> glyph(char ch){
         case 'M': return {"10001","11011","10101","10101","10001","10001","10001"};
         case 'V': return {"10001","10001","10001","10001","10001","01010","00100"};
         case 'W': return {"10001","10001","10001","10101","10101","10101","01010"};
+        case 'F': return {"11111","10000","10000","11110","10000","10000","10000"};
+        case 'G': return {"01111","10000","10000","10111","10001","10001","01111"};
+        case 'J': return {"00111","00010","00010","00010","00010","10010","01100"};
+        case 'Q': return {"01110","10001","10001","10001","10101","10010","01101"};
+        case 'U': return {"10001","10001","10001","10001","10001","10001","01110"};
+        case 'X': return {"10001","10001","01010","00100","01010","10001","10001"};
+        case 'Y': return {"10001","10001","01010","00100","00100","00100","00100"};
+        case 'Z': return {"11111","00001","00010","00100","01000","10000","11111"};
         case '!': return {"00100","00100","00100","00100","00100","00000","00100"};
+        case '.': return {"00000","00000","00000","00000","00000","01100","01100"};
+        case '-': return {"00000","00000","00000","11111","00000","00000","00000"};
+        case '/': return {"00001","00001","00010","00100","01000","10000","10000"};
         default: return {"00000","00000","00000","00000","00000","00000","00000"};
     }
 }
 void drawText(const std::string& text,float x,float y,float s,glm::vec4 c){
     for(char ch:text){
+        if(ch>='0'&&ch<='9'){ drawDigit(ch-'0',x,y,s,c); x+=6*s; continue; }
         const auto rows=glyph(ch);
         for(int r=0;r<7;++r) for(int col=0;col<5;++col)
             if(rows[r][col]=='1') rect(x+col*s,y-r*s,s*.8f,s*.8f,c);
@@ -1399,26 +1439,30 @@ void drawCenteredText(const std::string& text,float centerX,float y,float s,glm:
     drawText(text,centerX-float(text.size())*6*s*.5f,y,s,c);
 }
 
-enum class SoundCue : size_t { Whoosh=0, Poof=1, Reveal=2 };
+// Story audio clips. Drop the files into assets/audio/ as 16/24/32-bit PCM or
+// float WAV; any sample rate and mono or stereo are accepted.
+//   1.wav  plays while the smoke covers the whole screen.
+enum class SoundCue : size_t { Narration1=0 };
+constexpr std::array<const char*,1> SOUND_PATHS={ "assets/audio/1.wav" };
 struct AudioClip { std::vector<int16_t> stereo44100; };
 
 class AsyncAudioPlayer {
 public:
     ~AsyncAudioPlayer(){ stop(); }
     void loadAssets(){
-        const std::array<std::string,3> paths={
-            "assets/audio/01_magic_whoosh.wav",
-            "assets/audio/02_magic_poof.wav",
-            "assets/audio/03_magic_reveal.wav"
-        };
-        for(size_t i=0;i<paths.size();++i){
-            if(!loadWav(paths[i],clips[i])){
-                std::ifstream probe(paths[i],std::ios::binary);
-                if(!probe) std::cerr<<"Audio asset missing: "<<paths[i]<<"\n";
-                else std::cerr<<"Audio asset unsupported or unreadable: "<<paths[i]<<"\n";
+        for(size_t i=0;i<SOUND_PATHS.size();++i){
+            if(!loadWav(SOUND_PATHS[i],clips[i])){
+                std::ifstream probe(SOUND_PATHS[i],std::ios::binary);
+                if(!probe) std::cerr<<"Audio not added yet: "<<SOUND_PATHS[i]<<" (the scene will use a silent pause)\n";
+                else std::cerr<<"Audio asset unsupported or unreadable: "<<SOUND_PATHS[i]<<" (use a PCM WAV)\n";
             }else ready[i]=true;
         }
-        anyReady=ready[0]||ready[1]||ready[2];
+        anyReady=std::any_of(ready.begin(),ready.end(),[](bool r){ return r; });
+    }
+    // Length of a loaded clip in seconds, or 0 if the clip is missing.
+    float duration(SoundCue cue) const {
+        const size_t i=static_cast<size_t>(cue);
+        return i<ready.size()&&ready[i]?float(clips[i].stereo44100.size()/2)/44100.0f:0.0f;
     }
     void start(){ if(anyReady&&!worker.joinable()) worker=std::thread(&AsyncAudioPlayer::run,this); }
     void play(SoundCue cue){
@@ -1513,8 +1557,8 @@ private:
         }
         snd_pcm_drop(pcm); snd_pcm_close(pcm);
     }
-    std::array<AudioClip,3> clips;
-    std::array<bool,3> ready{false,false,false};
+    std::array<AudioClip,SOUND_PATHS.size()> clips;
+    std::array<bool,SOUND_PATHS.size()> ready{};
     bool anyReady=false,stopping=false;
     std::mutex mutex;
     std::condition_variable wake;
@@ -1522,10 +1566,76 @@ private:
     std::thread worker;
 };
 
+// Listens to the default microphone for the sharp click of a finger snap.
+// A snap is a very short, bright transient: the high-passed loudness of one
+// ~6 ms block jumps far above both the background level and the block before.
+// Set TWGW_SNAP_THRESHOLD (default 0.03) lower if snaps are missed, higher if
+// claps or talking trigger it. Press D in the app to see the live mic level.
+class SnapListener {
+public:
+    ~SnapListener(){ stop(); }
+    void start(){ if(!worker.joinable()) worker=std::thread(&SnapListener::run,this); }
+    void stop(){ stopping=true; if(worker.joinable()) worker.join(); }
+    // Only snaps heard while armed count, so the story audio cannot trigger it.
+    std::atomic<bool> armed{false};
+    std::atomic<bool> available{false};
+    std::atomic<uint32_t> snapCount{0};
+    std::atomic<float> level{0.0f};
+private:
+    void run(){
+        float threshold=0.03f;
+        if(const char* v=std::getenv("TWGW_SNAP_THRESHOLD")){
+            const float parsed=std::strtof(v,nullptr);
+            if(parsed>0.0f) threshold=parsed;
+        }
+        snd_pcm_t* pcm=nullptr;
+        int rc=snd_pcm_open(&pcm,"default",SND_PCM_STREAM_CAPTURE,0);
+        if(rc<0){ std::cerr<<"Microphone unavailable ("<<snd_strerror(rc)<<"): snap by sound disabled\n"; return; }
+        rc=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,1,44100,1,50000);
+        if(rc<0){ std::cerr<<"Microphone setup failed ("<<snd_strerror(rc)<<"): snap by sound disabled\n"; snd_pcm_close(pcm); return; }
+        available=true;
+        std::cout<<"Listening for finger snaps on the default microphone\n";
+        constexpr snd_pcm_uframes_t frames=256;
+        std::array<int16_t,frames> buffer{};
+        float noiseFloor=0.01f, previousRms=0.0f, lastSample=0.0f;
+        auto lastSnap=std::chrono::steady_clock::now()-std::chrono::seconds(10);
+        while(!stopping){
+            const snd_pcm_sframes_t n=snd_pcm_readi(pcm,buffer.data(),frames);
+            if(n<0){
+                if(snd_pcm_recover(pcm,static_cast<int>(n),1)<0){ std::cerr<<"Microphone read failed\n"; break; }
+                continue;
+            }
+            if(n==0) continue;
+            double energy=0.0; float peak=0.0f;
+            for(snd_pcm_sframes_t i=0;i<n;++i){
+                const float x=float(buffer[i])/32768.0f;
+                const float bright=x-lastSample; lastSample=x;   // first difference keeps the click, drops hum/voice body
+                energy+=double(bright)*bright; peak=std::max(peak,std::abs(x));
+            }
+            const float rms=float(std::sqrt(energy/double(n)));
+            level=rms;
+            const auto now=std::chrono::steady_clock::now();
+            const bool onset=rms>threshold && rms>noiseFloor*8.0f && rms>previousRms*3.0f && peak>0.12f;
+            if(onset && armed && now-lastSnap>std::chrono::milliseconds(600)){
+                lastSnap=now; ++snapCount;
+            }
+            // Background level: drops quickly, rises slowly so a snap does not raise it.
+            noiseFloor=rms<noiseFloor?noiseFloor*0.8f+rms*0.2f:noiseFloor*0.998f+rms*0.002f;
+            noiseFloor=std::max(noiseFloor,0.0005f);
+            previousRms=rms;
+        }
+        snd_pcm_drop(pcm); snd_pcm_close(pcm);
+        available=false;
+    }
+    std::atomic<bool> stopping{false};
+    std::thread worker;
+};
+
 // ------------------------------------------------------------ game state ---
 enum class MissionId { TheRichLife, TheCoolLife };
-enum class Stage { Smoke, Lamp, Choices, TheRichLife, TheCoolLife, MissionComplete };
-Stage stage=Stage::Lamp;
+// WaitSnap -> Lamp -> Smoke -> Choices -> TheCoolLife / TheRichLife
+enum class Stage { WaitSnap, Lamp, Smoke, Choices, TheRichLife, TheCoolLife, MissionComplete };
+Stage stage=Stage::WaitSnap;
 MissionId chosenMission=MissionId::TheRichLife;
 OneEuroFilter handXFilters[2],handYFilters[2];
 OneEuroFilter landmarkXFilters[2][21],landmarkYFilters[2][21];
@@ -1546,24 +1656,30 @@ glm::vec2 previousInteractionPoint(0.5f);
 bool havePreviousInteractionPoint=false;
 std::string debugGesture="NONE";
 bool collisionTouched=false;
-struct RubState {
-    bool active=false;
-    float previousU=0.0f, strokeTravel=0.0f, totalTravel=0.0f, candidateTravel=0.0f;
-    int direction=0,candidateDirection=0,reversals=0;
-    std::chrono::steady_clock::time_point started{},lastMove{};
-};
-RubState rubStates[2];
 std::array<glm::vec2,4> smoothedMarkerCorners{};
 std::array<glm::vec2,4> targetRubCorners{};
-bool haveRubRegion=false,smokeReturnsToChoices=false;
-uint32_t rubRegionSequence=0,smokeSoundMask=0;
+bool haveRubRegion=false;
+uint32_t rubRegionSequence=0;
 std::chrono::steady_clock::time_point rubRegionLastSeen{},rubRegionReacquired{};
-std::chrono::steady_clock::time_point lastRubTrigger{};
+// Hand-over-marker (cover) detection.
+float coverFraction=0.0f;
+std::chrono::steady_clock::time_point coverSince{};
+// Smoke: when the full-screen smoke starts to clear (seconds after it began).
+float smokeFadeStart=SMOKE_COVER_SECONDS+SMOKE_MIN_HOLD_SECONDS;
+bool smokeAudioStarted=false;
+// Wish selection: hand must rest on a box; a box only counts after the hand
+// has been seen outside it, so a hand already there when the wishes appear
+// does not pick it by accident.
+int wishHover=-1;
+std::array<bool,2> wishArmed{false,false};
+std::chrono::steady_clock::time_point wishHoverSince{};
+// Camera finger-snap gesture (thumb + middle finger pinch, then fast release).
+bool snapPinched=false;
+std::chrono::steady_clock::time_point snapPinchSeen{};
 
 float secondsSince(std::chrono::steady_clock::time_point t){
     return std::chrono::duration<float>(std::chrono::steady_clock::now()-t).count();
 }
-void resetRubState(RubState& r){ r=RubState{}; }
 bool pointInMarkerQuad(glm::vec2 p,const std::array<glm::vec2,4>& q){
     float sign=0.0f;
     for(int i=0;i<4;++i){
@@ -1575,36 +1691,57 @@ bool pointInMarkerQuad(glm::vec2 p,const std::array<glm::vec2,4>& q){
     }
     return sign!=0.0f;
 }
-bool markerLocalPosition(glm::vec2 p,const std::array<glm::vec2,4>& q,glm::vec2& local){
-    const glm::vec2 p0=q[0],p1=q[1],p2=q[2],p3=q[3];
-    const float dx1=p1.x-p2.x,dx2=p3.x-p2.x,dx3=p0.x-p1.x+p2.x-p3.x;
-    const float dy1=p1.y-p2.y,dy2=p3.y-p2.y,dy3=p0.y-p1.y+p2.y-p3.y;
-    float g=0.0f,h=0.0f;
-    if(std::abs(dx3)>1e-6f||std::abs(dy3)>1e-6f){
-        const float denominator=dx1*dy2-dx2*dy1;
-        if(std::abs(denominator)<1e-7f) return false;
-        g=(dx3*dy2-dx2*dy3)/denominator;
-        h=(dx1*dy3-dx3*dy1)/denominator;
+// Share (0..1) of the marker quad hidden by the hand. The hand area is the
+// convex hull of its 21 landmarks, grown a little because the real hand is
+// wider than its skeleton. Coordinates are corrected for screen aspect.
+float markerCoverFraction(const std::array<glm::vec3,21>& landmarks,
+                          const std::array<glm::vec2,4>& quad,float aspect){
+    std::vector<glm::vec2> pts; pts.reserve(21);
+    glm::vec2 centroid(0.0f);
+    for(const auto& l:landmarks){ pts.emplace_back(l.x*aspect,l.y); centroid+=pts.back(); }
+    centroid/=float(pts.size());
+    for(auto& p:pts) p=centroid+(p-centroid)*1.18f;
+    std::sort(pts.begin(),pts.end(),[](glm::vec2 a,glm::vec2 b){ return a.x<b.x||(a.x==b.x&&a.y<b.y); });
+    auto cross=[](glm::vec2 o,glm::vec2 a,glm::vec2 b){ return (a.x-o.x)*(b.y-o.y)-(a.y-o.y)*(b.x-o.x); };
+    std::vector<glm::vec2> hull(pts.size()*2);
+    size_t k=0;
+    for(size_t i=0;i<pts.size();++i){
+        while(k>=2&&cross(hull[k-2],hull[k-1],pts[i])<=0.0f) --k;
+        hull[k++]=pts[i];
     }
-    glm::mat3 homography(1.0f);
-    homography[0]=glm::vec3(p1.x-p0.x+g*p1.x,p1.y-p0.y+g*p1.y,g);
-    homography[1]=glm::vec3(p3.x-p0.x+h*p3.x,p3.y-p0.y+h*p3.y,h);
-    homography[2]=glm::vec3(p0.x,p0.y,1.0f);
-    const glm::vec3 uvw=glm::inverse(homography)*glm::vec3(p,1.0f);
-    if(std::abs(uvw.z)<1e-7f) return false;
-    local=glm::vec2(uvw)/uvw.z;
-    return std::isfinite(local.x)&&std::isfinite(local.y);
+    for(size_t i=pts.size()-1,t=k+1;i>0;--i){
+        while(k>=t&&cross(hull[k-2],hull[k-1],pts[i-1])<=0.0f) --k;
+        hull[k++]=pts[i-1];
+    }
+    hull.resize(k>0?k-1:0);
+    if(hull.size()<3) return 0.0f;
+    auto insideHull=[&](glm::vec2 p){
+        for(size_t i=0;i<hull.size();++i)
+            if(cross(hull[i],hull[(i+1)%hull.size()],p)<0.0f) return false;
+        return true;
+    };
+    constexpr int N=6;
+    int covered=0;
+    for(int r=0;r<N;++r) for(int c=0;c<N;++c){
+        const float u=(float(c)+.5f)/N, v=(float(r)+.5f)/N;
+        glm::vec2 p=glm::mix(glm::mix(quad[0],quad[1],u),glm::mix(quad[3],quad[2],u),v);
+        p.x*=aspect;
+        if(insideHull(p)) ++covered;
+    }
+    return float(covered)/float(N*N);
 }
-void drawSmoke(float time,glm::vec2 origin,float heightToWidth){
-    if(time<0.0f||time>SMOKE_DURATION_SECONDS) return;
+// Smoke pours out of the lamp spout, fills the screen by SMOKE_COVER_SECONDS,
+// stays thick until fadeStart, then clears over SMOKE_FADE_SECONDS.
+void drawSmoke(float time,glm::vec2 origin,float heightToWidth,float fadeStart){
+    if(time<0.0f||time>fadeStart+SMOKE_FADE_SECONDS) return;
     auto random01=[](int n){ const float v=std::sin(float(n)*12.9898f+78.233f)*43758.5453f; return v-std::floor(v); };
     const float expansion=1.0f-(1.0f-std::clamp(time/1.8f,0.0f,1.0f))*(1.0f-std::clamp(time/1.8f,0.0f,1.0f));
     const float fill=std::clamp((time-.55f)/1.25f,0.0f,1.0f);
     const float coverage=fill*fill*(3.0f-2.0f*fill);
     float opacity=1.0f;
     if(time>=.5f&&time<1.8f) opacity=glm::mix(.96f,.82f,(time-.5f)/1.3f);
-    else if(time>=1.8f&&time<3.3f) opacity=.98f;
-    else if(time>=3.3f) { const float d=std::clamp((time-3.3f)/1.2f,0.0f,1.0f); opacity=1.0f-d*d*(3.0f-2.0f*d); }
+    else if(time>=1.8f&&time<fadeStart) opacity=.98f;
+    else if(time>=fadeStart) { const float d=std::clamp((time-fadeStart)/SMOKE_FADE_SECONDS,0.0f,1.0f); opacity=.98f*(1.0f-d*d*(3.0f-2.0f*d)); }
     std::vector<SmokeInstance> particles; particles.reserve(378);
     for(int row=0;row<9;++row) for(int col=0;col<14;++col){
         const int id=row*14+col;
@@ -1635,17 +1772,53 @@ void drawSmoke(float time,glm::vec2 origin,float heightToWidth){
     glDrawArraysInstanced(GL_TRIANGLES,0,6,static_cast<GLsizei>(particles.size()));
     glBindVertexArray(0); glDisable(GL_BLEND);
 }
-void drawChoices(){
+// The two wish boxes, in NDC (x, y = bottom-left corner; w, h). Box 0 is
+// wish 1 (cool), box 1 is wish 2 (rich). They sit left and right of centre so
+// the hand can reach them without passing over the lamp.
+struct WishBox { MissionId mission; float x,y,w,h; const char* number; const char* word;
+                 glm::vec4 fill,text; };
+const std::array<WishBox,2> WISH_BOXES={{
+    {MissionId::TheCoolLife,-.88f,-.34f,.70f,.62f,"1.","COOL!",glm::vec4(.12f,.20f,.38f,.92f),glm::vec4(.88f,.94f,1,1)},
+    {MissionId::TheRichLife, .18f,-.34f,.70f,.62f,"2.","RICH!",glm::vec4(.38f,.22f,.06f,.92f),glm::vec4(1,.91f,.72f,1)},
+}};
+bool insideWishBox(const WishBox& b,glm::vec2 uv){
+    const float x=uv.x*2.0f-1.0f, y=1.0f-uv.y*2.0f;
+    return x>=b.x&&x<=b.x+b.w&&y>=b.y&&y<=b.y+b.h;
+}
+// fadeIn 0..1; hovered = box index under the hand (-1 none); progress 0..1 dwell.
+void drawChoices(float fadeIn,int hovered,float progress){
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-    rect(-.84f,-.72f,1.68f,.48f,glm::vec4(.035f,.025f,.06f,.88f));
-    rect(-.77f,-.65f,.70f,.34f,glm::vec4(.35f,.19f,.08f,.96f));
-    rect(.07f,-.65f,.70f,.34f,glm::vec4(.12f,.20f,.34f,.96f));
-    drawCenteredText("I WANT TO BE",-.42f,-.43f,.008f,glm::vec4(1,.91f,.72f,1));
-    drawCenteredText("RICH!",-.42f,-.53f,.012f,glm::vec4(1,.91f,.72f,1));
-    drawCenteredText("I WANT TO BE",.42f,-.43f,.008f,glm::vec4(.88f,.94f,1,1));
-    drawCenteredText("COOL!",.42f,-.53f,.012f,glm::vec4(.88f,.94f,1,1));
-    drawCenteredText("PRESS 1 FOR RICH  -  PRESS 2 FOR COOL",0.0f,-.64f,.0065f,glm::vec4(1,1,1,.95f));
+    const float a=std::clamp(fadeIn,0.0f,1.0f);
+    drawCenteredText("MAKE A WISH",0.0f,.62f,.016f,glm::vec4(1,.93f,.62f,a));
+    for(int i=0;i<2;++i){
+        const WishBox& b=WISH_BOXES[i];
+        const bool hot=i==hovered;
+        const float grow=hot?.02f:0.0f;
+        glm::vec4 border=hot?glm::vec4(1,.95f,.55f,a):glm::vec4(1,1,1,.55f*a);
+        rect(b.x-.012f-grow,b.y-.012f-grow,b.w+.024f+2*grow,b.h+.024f+2*grow,border);
+        glm::vec4 fill=b.fill; fill.a*=a;
+        rect(b.x-grow,b.y-grow,b.w+2*grow,b.h+2*grow,fill);
+        const float cx=b.x+b.w*.5f;
+        glm::vec4 text=b.text; text.a*=a;
+        drawCenteredText(b.number,cx,b.y+b.h-.07f,.012f,text);
+        drawCenteredText("I WANT TO BE",cx,b.y+b.h*.62f,.0085f,text);
+        drawCenteredText(b.word,cx,b.y+b.h*.40f,.017f,text);
+        if(hot){   // dwell progress bar along the bottom of the box
+            rect(b.x+.04f,b.y+.05f,b.w-.08f,.035f,glm::vec4(0,0,0,.45f*a));
+            rect(b.x+.04f,b.y+.05f,(b.w-.08f)*std::clamp(progress,0.0f,1.0f),.035f,glm::vec4(1,.95f,.55f,a));
+        }
+    }
+    drawCenteredText("HOLD YOUR HAND ON A WISH",0.0f,-.52f,.0085f,glm::vec4(1,1,1,.9f*a));
     glDisable(GL_BLEND);
+}
+// Short centred instruction near the bottom of the screen.
+void drawPrompt(const std::string& text,float pulseTime){
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    const float s=.011f, w=float(text.size())*6*s+.08f;
+    rect(-w*.5f,-.86f,w,.15f,glm::vec4(.02f,.015f,.04f,.72f));
+    const float glow=.75f+.25f*std::sin(pulseTime*3.0f);
+    drawCenteredText(text,0.0f,-.75f,s,glm::vec4(1,.92f,.62f,glow));
+    glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST);
 }
 void drawMissionPlaceholder(MissionId mission,float time){
     glDisable(GL_DEPTH_TEST);
@@ -1776,6 +1949,9 @@ int main(){
     AsyncAudioPlayer audio;
     audio.loadAssets();
     audio.start();
+    SnapListener snapListener;
+    snapListener.start();
+    uint32_t seenSnapCount=0;
     std::thread cameraThread(cameraServer),handThread(handServer),markerThread(markerServer),
                 occlusionThread(occlusionServer),discoveryThread(discoveryServer);
 
@@ -1821,10 +1997,29 @@ int main(){
         const bool d=glfwGetKey(window,key)==GLFW_PRESS;
         const bool e=d&&!keyPrev[key]; keyPrev[key]=d; return e;
     };
-    auto beginSmoke=[&](std::chrono::steady_clock::time_point at,bool returnToChoices){
-        stage=Stage::Smoke; stageStart=at; smokeReturnsToChoices=returnToChoices; smokeSoundMask=0;
-        for(auto& rub:rubStates) resetRubState(rub);
+    auto enterStage=[&](Stage next,std::chrono::steady_clock::time_point at){
+        stage=next; stageStart=at;
+        snapListener.armed=(next==Stage::WaitSnap);
+        coverSince={}; coverFraction=0.0f; snapPinched=false;
+        if(next==Stage::Smoke){
+            // Hold the full-screen smoke for as long as audio 1 lasts.
+            const float clip=audio.duration(SoundCue::Narration1);
+            smokeFadeStart=SMOKE_COVER_SECONDS+(clip>0.0f?clip+SMOKE_AFTER_AUDIO_SECONDS:SMOKE_MIN_HOLD_SECONDS);
+            smokeAudioStarted=false;
+        }
+        if(next==Stage::Choices){ wishHover=-1; wishArmed={false,false}; }
+        if(next==Stage::TheRichLife){
+            chosenMission=MissionId::TheRichLife;
+            moneyScore=0; spawnAccumulator=0.0f; moneyObjects.clear(); collectBursts.clear();
+        }
+        if(next==Stage::TheCoolLife){
+            chosenMission=MissionId::TheCoolLife;
+            danceStep=0; stableFingerCount=0; stableGestureSince={};
+        }
+        lampScale=1.0f;
     };
+    enterStage(Stage::WaitSnap,std::chrono::steady_clock::now());
+    seenSnapCount=snapListener.snapCount.load();
 
     while(!glfwWindowShouldClose(window)){
         glfwPollEvents();
@@ -1841,6 +2036,7 @@ int main(){
         Hand h[2]; { std::lock_guard<std::mutex> lock(handMutex); h[0]=hands[0]; h[1]=hands[1]; }
         const int64_t handSeen=lastHandDataMs.load();
         if(handSeen==0 || networkNowMs()-handSeen>250){ h[0]=Hand{}; h[1]=Hand{}; }
+        const Hand rawHand=h[0];   // unfiltered, for the fast snap gesture
         for(int i=0;i<2;++i) if(h[i].present){
             const float missingFor=handCursors[i].initialized
                 ?std::chrono::duration<float>(now-handCursors[i].lastSeen).count():0.0f;
@@ -1953,39 +2149,37 @@ int main(){
         CameraFrame newFrame;
         {
             std::lock_guard<std::mutex> lock(frameMutex);
-            if(latestFrame.sequence!=uploadedFrameSequence)
-                newFrame=latestFrame;
-        }
-        if(!newFrame.bytes.empty()){
-            int w=0,hh=0,channels=0;
-            unsigned char* pixels=stbi_load_from_memory(
-                newFrame.bytes.data(),static_cast<int>(newFrame.bytes.size()),&w,&hh,&channels,3);
-            if(pixels){
-                glBindTexture(GL_TEXTURE_2D,bgTexture);
-                if((GLuint)w!=currentW||(GLuint)hh!=currentH){
-                    glTexImage2D(GL_TEXTURE_2D,0,GL_RGB,w,hh,0,GL_RGB,GL_UNSIGNED_BYTE,pixels);
-                    currentW=w; currentH=hh;
-                }else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,hh,GL_RGB,GL_UNSIGNED_BYTE,pixels);
-
-                // Cheap light estimation: average the feed, tint/scale the lamp's ambient.
-                if(lightEstimation){
-                    double sr=0,sg=0,sb=0; size_t cnt=0;
-                    const size_t total=static_cast<size_t>(w)*hh;
-                    for(size_t i=0;i<total;i+=37){ sr+=pixels[i*3]; sg+=pixels[i*3+1]; sb+=pixels[i*3+2]; ++cnt; }
-                    if(cnt){
-                        glm::vec3 m(float(sr/cnt)/255.0f,float(sg/cnt)/255.0f,float(sb/cnt)/255.0f);
-                        m=glm::pow(glm::max(m,glm::vec3(0.001f)),glm::vec3(2.2f));
-                        const float lum=glm::dot(m,glm::vec3(0.2126f,0.7152f,0.0722f));
-                        const glm::vec3 tint=glm::clamp(glm::mix(glm::vec3(1.0f),m/lum,0.5f),glm::vec3(0.8f),glm::vec3(1.25f));
-                        const float gain=std::clamp(std::sqrt(lum/0.15f),0.6f,1.4f);
-                        const float k=std::min(1.0f,dt*2.0f);
-                        camTint+=(tint-camTint)*k; camGain+=(gain-camGain)*k;
-                    }
-                }
-                stbi_image_free(pixels); cameraReady=true;
+            if(latestFrame.sequence!=uploadedFrameSequence){
+                newFrame=std::move(latestFrame);
+                latestFrame.sequence=newFrame.sequence;   // keep the counter; pixels moved out
             }
-            // Avoid repeatedly decoding a malformed frame; a later received frame
-            // has a new sequence and will still be processed normally.
+        }
+        if(!newFrame.rgb.empty()){
+            const int w=newFrame.width, hh=newFrame.height;
+            const unsigned char* pixels=newFrame.rgb.data();
+            glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+            glBindTexture(GL_TEXTURE_2D,bgTexture);
+            if((GLuint)w!=currentW||(GLuint)hh!=currentH){
+                glTexImage2D(GL_TEXTURE_2D,0,GL_RGB,w,hh,0,GL_RGB,GL_UNSIGNED_BYTE,pixels);
+                currentW=w; currentH=hh;
+            }else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,hh,GL_RGB,GL_UNSIGNED_BYTE,pixels);
+
+            // Cheap light estimation: average the feed, tint/scale the lamp's ambient.
+            if(lightEstimation){
+                double sr=0,sg=0,sb=0; size_t cnt=0;
+                const size_t total=static_cast<size_t>(w)*hh;
+                for(size_t i=0;i<total;i+=37){ sr+=pixels[i*3]; sg+=pixels[i*3+1]; sb+=pixels[i*3+2]; ++cnt; }
+                if(cnt){
+                    glm::vec3 m(float(sr/cnt)/255.0f,float(sg/cnt)/255.0f,float(sb/cnt)/255.0f);
+                    m=glm::pow(glm::max(m,glm::vec3(0.001f)),glm::vec3(2.2f));
+                    const float lum=glm::dot(m,glm::vec3(0.2126f,0.7152f,0.0722f));
+                    const glm::vec3 tint=glm::clamp(glm::mix(glm::vec3(1.0f),m/lum,0.5f),glm::vec3(0.8f),glm::vec3(1.25f));
+                    const float gain=std::clamp(std::sqrt(lum/0.15f),0.6f,1.4f);
+                    const float k=std::min(1.0f,dt*2.0f);
+                    camTint+=(tint-camTint)*k; camGain+=(gain-camGain)*k;
+                }
+            }
+            cameraReady=true;
             uploadedFrameSequence=newFrame.sequence;
         }
 
@@ -1995,24 +2189,19 @@ int main(){
             if(!haveUploadedOcclusion || latestOcclusionFrame.sequence!=uploadedOcclusionSequence)
                 newOcclusion=latestOcclusionFrame;
         }
-        if(!newOcclusion.png.empty()){
-            int w=0,hh=0,channels=0;
-            unsigned char* mask=stbi_load_from_memory(newOcclusion.png.data(),
-                static_cast<int>(newOcclusion.png.size()),&w,&hh,&channels,1);
-            if(mask && w==newOcclusion.width && hh==newOcclusion.height){
-                glBindTexture(GL_TEXTURE_2D,handMaskTexture);
-                if(static_cast<GLuint>(w)!=maskW || static_cast<GLuint>(hh)!=maskH){
-                    glTexImage2D(GL_TEXTURE_2D,0,GL_R8,w,hh,0,GL_RED,GL_UNSIGNED_BYTE,mask);
-                    maskW=static_cast<GLuint>(w); maskH=static_cast<GLuint>(hh);
-                }else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,hh,GL_RED,GL_UNSIGNED_BYTE,mask);
-                handMaskReady=true;
-                haveUploadedOcclusion=true; uploadedOcclusionSequence=newOcclusion.sequence;
-                occlusionDepth0=newOcclusion.depth0; occlusionDepth1=newOcclusion.depth1;
-                occlusionReceived=newOcclusion.received;
-                handMaskPixels=static_cast<size_t>(std::count_if(mask,mask+static_cast<size_t>(w)*hh,
-                    [](unsigned char value){ return value>32; }));
-            }
-            if(mask) stbi_image_free(mask);
+        if(!newOcclusion.mask.empty()){
+            const int w=newOcclusion.width, hh=newOcclusion.height;
+            glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+            glBindTexture(GL_TEXTURE_2D,handMaskTexture);
+            if(static_cast<GLuint>(w)!=maskW || static_cast<GLuint>(hh)!=maskH){
+                glTexImage2D(GL_TEXTURE_2D,0,GL_R8,w,hh,0,GL_RED,GL_UNSIGNED_BYTE,newOcclusion.mask.data());
+                maskW=static_cast<GLuint>(w); maskH=static_cast<GLuint>(hh);
+            }else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,hh,GL_RED,GL_UNSIGNED_BYTE,newOcclusion.mask.data());
+            handMaskReady=true;
+            haveUploadedOcclusion=true; uploadedOcclusionSequence=newOcclusion.sequence;
+            occlusionDepth0=newOcclusion.depth0; occlusionDepth1=newOcclusion.depth1;
+            occlusionReceived=newOcclusion.received;
+            handMaskPixels=newOcclusion.maskPixels;
         }
         if(!lightEstimation){ camTint=glm::vec3(1.0f); camGain=1.0f; }
 
@@ -2055,80 +2244,70 @@ int main(){
         if(smokeOriginUv.x<0.0f||smokeOriginUv.x>1.0f||smokeOriginUv.y<0.0f||smokeOriginUv.y>1.0f)
             smokeOriginUv=projectedLamp().first;
         const glm::vec2 smokeOriginNdc(2.0f*smokeOriginUv.x-1.0f,1.0f-2.0f*smokeOriginUv.y);
+        const float aspect=float(fbW)/float(std::max(fbH,1));
+        const bool handUsable=h[0].present&&h[0].confidence>=0.55f;
+
+        // ---- 1. Snap: microphone click or thumb+middle pinch-and-release ----
+        if(stage==Stage::WaitSnap){
+            bool snapped=keyEdge(GLFW_KEY_SPACE);   // keyboard stand-in for testing
+            const uint32_t micSnaps=snapListener.snapCount.load();
+            if(micSnaps!=seenSnapCount){ seenSnapCount=micSnaps; snapped=true; std::cout<<"Snap heard\n"; }
+            if(rawHand.present&&rawHand.confidence>=0.55f){
+                auto at=[&](int i){ return glm::vec2(rawHand.landmarks[i].x*aspect,rawHand.landmarks[i].y); };
+                const float palm=std::max(glm::length(at(9)-at(0)),1e-3f);
+                const float gap=glm::length(at(4)-at(12))/palm;
+                if(gap<0.35f){ snapPinched=true; snapPinchSeen=now; }
+                else if(snapPinched){
+                    if(secondsSince(snapPinchSeen)>GESTURE_SNAP_WINDOW_SECONDS) snapPinched=false;
+                    else if(gap>0.80f){ snapPinched=false; snapped=true; std::cout<<"Snap gesture seen\n"; }
+                }
+            }else snapPinched=false;
+            if(snapped) enterStage(Stage::Lamp,now);
+        }else seenSnapCount=snapListener.snapCount.load();
+
+        // ---- 2. Lamp on the marker; hand covering it starts the smoke -------
+        if(stage==Stage::Lamp){
+            const float t=secondsSince(stageStart);
+            const float grow=std::clamp(t/LAMP_APPEAR_SECONDS,0.0f,1.0f);
+            lampScale=1.0f-(1.0f-grow)*(1.0f-grow)*(1.0f-grow);   // ease-out pop-in
+            const bool regionKnown=haveRubRegion&&regionAge<5.0f;
+            coverFraction=(handUsable&&regionKnown)
+                ?markerCoverFraction(h[0].landmarks,smoothedMarkerCorners,aspect):0.0f;
+            const bool covering=t>=COVER_ARM_SECONDS&&coverFraction>=COVER_MIN_FRACTION;
+            if(!covering) coverSince={};
+            else if(coverSince.time_since_epoch().count()==0) coverSince=now;
+            if((covering&&secondsSince(coverSince)>=COVER_HOLD_SECONDS)||keyEdge(GLFW_KEY_C))
+                enterStage(Stage::Smoke,now);
+        }
+
+        // ---- 3. Smoke from the spout fills the screen while audio 1 plays ---
         if(stage==Stage::Smoke){
             const float smokeTime=secondsSince(stageStart);
-            if(!(smokeSoundMask&1u)){ audio.play(SoundCue::Poof); smokeSoundMask|=1u; }
-            if(smokeTime>=.5f&&!(smokeSoundMask&2u)){ audio.play(SoundCue::Whoosh); smokeSoundMask|=2u; }
-            if(smokeTime>=3.3f&&!(smokeSoundMask&4u)){ audio.play(SoundCue::Reveal); smokeSoundMask|=4u; }
-            if(smokeTime>=SMOKE_DURATION_SECONDS){
-                stage=smokeReturnsToChoices?Stage::Choices:Stage::Lamp;
-                stageStart=now; smokeReturnsToChoices=false;
+            if(smokeTime>=SMOKE_COVER_SECONDS&&!smokeAudioStarted){
+                audio.play(SoundCue::Narration1); smokeAudioStarted=true;
             }
+            if(smokeTime>=smokeFadeStart+SMOKE_FADE_SECONDS) enterStage(Stage::Choices,now);
         }
 
-        if(stage==Stage::Lamp){
-            for(int i=0;i<1;++i){
-                RubState& rub=rubStates[i];
-                glm::vec2 local;
-                const glm::vec2 fingertip(h[i].indexTipX,h[i].indexTipY);
-                if(!h[i].present || h[i].confidence<0.55f){
-                    if(rub.active && std::chrono::duration<float>(now-rub.lastMove).count()>0.24f)
-                        resetRubState(rub);
-                    continue;
-                }
-                if(!markerRegionActive || !pointInMarkerQuad(fingertip,smoothedMarkerCorners) ||
-                   !markerLocalPosition(fingertip,smoothedMarkerCorners,local)){
-                    if(rub.active && std::chrono::duration<float>(now-rub.lastMove).count()>0.24f)
-                        resetRubState(rub);
-                    continue;
-                }
-                if(!rub.active){
-                    rub.active=true; rub.previousU=local.x; rub.started=rub.lastMove=now;
-                    continue;
-                }
-                const float elapsed=std::chrono::duration<float>(now-rub.started).count();
-                const float idle=std::chrono::duration<float>(now-rub.lastMove).count();
-                if(elapsed>2.8f||idle>.65f){
-                    resetRubState(rub); rub.active=true; rub.previousU=local.x; rub.started=rub.lastMove=now;
-                    continue;
-                }
-                const float delta=local.x-rub.previousU; rub.previousU=local.x;
-                const float distance=std::abs(delta);
-                if(distance<.004f) continue;
-                rub.totalTravel+=distance; rub.lastMove=now;
-                const int direction=delta>0.0f?1:-1;
-                if(rub.direction==0){
-                    if(distance>=.025f){ rub.direction=direction; rub.strokeTravel=distance; }
-                }else if(direction==rub.direction){
-                    rub.strokeTravel+=distance; rub.candidateDirection=0; rub.candidateTravel=0.0f;
-                }else{
-                    if(rub.candidateDirection!=direction){ rub.candidateDirection=direction; rub.candidateTravel=distance; }
-                    else rub.candidateTravel+=distance;
-                    if(rub.strokeTravel>=.12f&&rub.candidateTravel>=.10f){
-                        ++rub.reversals; rub.direction=direction;
-                        rub.strokeTravel=rub.candidateTravel;
-                        rub.candidateDirection=0; rub.candidateTravel=0.0f;
-                    }
-                }
-                const float cooldown=lastRubTrigger.time_since_epoch().count()==0?100.0f:
-                    std::chrono::duration<float>(now-lastRubTrigger).count();
-                if(rub.reversals>=4&&rub.totalTravel>=.68f&&elapsed>=.45f&&elapsed<=2.8f&&cooldown>=1.5f){
-                    lastRubTrigger=now;
-                    beginSmoke(now,true);
-                    break;
-                }
-            }
-        }
-
-        // Mission selection is keyboard driven so the hand remains reserved
-        // for marker rubbing, money collection, and dance gestures.
+        // ---- 4. Two wishes; resting the hand on one chooses it --------------
         if(stage==Stage::Choices){
-            if(keyEdge(GLFW_KEY_1)){
-                chosenMission=MissionId::TheRichLife; stage=Stage::TheRichLife; stageStart=now;
-                moneyScore=0; spawnAccumulator=0.0f; moneyObjects.clear(); collectBursts.clear();
-            }else if(keyEdge(GLFW_KEY_2)){
-                chosenMission=MissionId::TheCoolLife; stage=Stage::TheCoolLife; stageStart=now;
-                danceStep=0; stableFingerCount=0; stableGestureSince={};
+            int under=-1;
+            if(handUsable){
+                const glm::vec2 palm(h[0].x,h[0].y), tipPoint(h[0].indexTipX,h[0].indexTipY);
+                for(int i=0;i<2;++i)
+                    if(insideWishBox(WISH_BOXES[i],tipPoint)||insideWishBox(WISH_BOXES[i],palm)){ under=i; break; }
+            }
+            for(int i=0;i<2;++i) if(under!=i) wishArmed[i]=true;
+            if(secondsSince(stageStart)<.6f) under=-1;   // let the boxes fade in first
+            if(under>=0&&!wishArmed[under]) under=-1;
+            if(under!=wishHover){ wishHover=under; wishHoverSince=now; }
+            int picked=-1;
+            if(wishHover>=0&&secondsSince(wishHoverSince)>=WISH_DWELL_SECONDS) picked=wishHover;
+            if(keyEdge(GLFW_KEY_1)) picked=0;
+            if(keyEdge(GLFW_KEY_2)) picked=1;
+            if(picked>=0){
+                std::cout<<"Wish chosen: "<<(picked==0?"cool":"rich")<<"\n";
+                enterStage(WISH_BOXES[picked].mission==MissionId::TheCoolLife?Stage::TheCoolLife:Stage::TheRichLife,now);
             }
         }
 
@@ -2208,14 +2387,11 @@ int main(){
                 }
             }else{stableFingerCount=0; stableGestureSince={};}
         }
-        if(stage==Stage::MissionComplete && keyEdge(GLFW_KEY_ENTER)){
-            stage=Stage::Lamp; stageStart=now; moneyScore=0; danceStep=0;
-            moneyObjects.clear(); collectBursts.clear();
-            for(auto& rub:rubStates) resetRubState(rub);
-        }
+        if(stage==Stage::MissionComplete && keyEdge(GLFW_KEY_ENTER)) enterStage(Stage::WaitSnap,now);
 
         // ---- Lamp transform, bounds and shadow pass -------------------------
-        const bool lampVisible=(stage==Stage::Lamp||stage==Stage::Choices);
+        const bool lampVisible=stage==Stage::Lamp||
+            (stage==Stage::Smoke&&secondsSince(stageStart)<SMOKE_LAMP_HIDE_SECONDS);
         glm::mat4 model(1.0f), lightVP(1.0f);
         glm::vec3 lampCenter(0.0f); float lampRadius=0.5f, shadowWorldTexel=0.002f;
         if(lampVisible){
@@ -2279,11 +2455,6 @@ int main(){
             glEnable(GL_DEPTH_TEST);
         }
 
-        if(stage==Stage::Smoke){
-            glDisable(GL_DEPTH_TEST);
-            drawSmoke(secondsSince(stageStart),smokeOriginNdc,fbW>0?float(fbH)/float(fbW):.5625f);
-            glEnable(GL_DEPTH_TEST);
-        }
         if(stage==Stage::TheRichLife || stage==Stage::TheCoolLife || stage==Stage::MissionComplete){
             drawMissionPlaceholder(chosenMission,secondsSince(stageStart));
             if(chosenMission==MissionId::TheRichLife){
@@ -2460,16 +2631,28 @@ int main(){
             glDepthMask(GL_TRUE); glEnable(GL_DEPTH_TEST); glActiveTexture(GL_TEXTURE0);
         }
 
+        if(stage==Stage::Smoke){
+            glDisable(GL_DEPTH_TEST);
+            drawSmoke(secondsSince(stageStart),smokeOriginNdc,fbW>0?float(fbH)/float(fbW):.5625f,smokeFadeStart);
+            glEnable(GL_DEPTH_TEST);
+        }
+
         drawNetworkStatus(cameraConnected,handsConnected,maskConnected);
 
-        if(stage==Stage::Choices||stage==Stage::TheRichLife||stage==Stage::TheCoolLife){
+        if(stage==Stage::WaitSnap) drawPrompt("SNAP YOUR FINGERS",secondsSince(stageStart));
+        if(stage==Stage::Lamp&&secondsSince(stageStart)>=COVER_ARM_SECONDS){
+            if(!haveFilteredPose) drawPrompt("SHOW THE MARKER TO THE CAMERA",secondsSince(stageStart));
+            else drawPrompt("COVER THE LAMP WITH YOUR HAND",secondsSince(stageStart));
+        }
+        if(stage==Stage::Choices){
             glDisable(GL_DEPTH_TEST);
-            if(stage==Stage::Choices) drawChoices();
+            drawChoices(secondsSince(stageStart)/.6f,wishHover,
+                        wishHover>=0?secondsSince(wishHoverSince)/WISH_DWELL_SECONDS:0.0f);
             glEnable(GL_DEPTH_TEST);
         }
         const float pixelAspect=fbW>0?float(fbH)/float(fbW):0.5625f;
-        if(handDebugMode)
-            drawHandCursor(0,handCursors[0],now,true,pixelAspect);
+        if(handDebugMode||stage==Stage::Choices)
+            drawHandCursor(0,handCursors[0],now,handDebugMode,pixelAspect);
         if(handDebugMode){
             glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
             if(markerRegionActive) for(const auto& corner:smoothedMarkerCorners){
@@ -2494,9 +2677,10 @@ int main(){
         }
 
         std::string title="The Wish Gone Wrong | ";
-        if(stage==Stage::Lamp) title+="Rub the physical ArUco marker with one index finger";
+        if(stage==Stage::WaitSnap) title+="Snap your fingers (SPACE to test)";
+        else if(stage==Stage::Lamp) title+="Cover the lamp on the marker with your hand (C to test)";
         else if(stage==Stage::Smoke) title+="A wish is materializing...";
-        else if(stage==Stage::Choices) title+="Press 1 for Rich or 2 for Cool";
+        else if(stage==Stage::Choices) title+="Hold your hand on a wish (1 cool, 2 rich)";
         else if(stage==Stage::TheRichLife) title+="Rich mission | score "+std::to_string(moneyScore)+" / 12";
         else if(stage==Stage::TheCoolLife) title+="Disco mission | next gesture "+std::to_string(std::min(danceStep+1,3));
         else title+="Mission complete | ENTER to play again";
@@ -2523,7 +2707,8 @@ int main(){
                 std::to_string(h[0].indexTipY).substr(0,4);
             title+=" | GESTURE "+debugGesture;
             title+=" | HIT "+std::string(collisionTouched?"YES":"NO");
-            title+=" | RUB "+std::to_string(rubStates[0].reversals);
+            title+=" | COVER "+std::to_string(int(coverFraction*100.0f))+"%";
+            title+=" | MIC "+(snapListener.available?std::to_string(snapListener.level.load()).substr(0,5):std::string("OFF"));
         }
         title+=showHandMaskDebug?" | O mask debug ON":" | O mask debug OFF";
         title+=" | M anchor, R reset";
@@ -2552,6 +2737,7 @@ int main(){
     if(markerThread.joinable()) markerThread.join();
     if(occlusionThread.joinable()) occlusionThread.join();
     if(discoveryThread.joinable()) discoveryThread.join();
+    snapListener.stop();
     audio.stop();
     for(const Mesh& mesh:meshes){ glDeleteVertexArrays(1,&mesh.vao); glDeleteBuffers(1,&mesh.vbo); }
     for(GLuint texture:ownedMaterialTextures) glDeleteTextures(1,&texture);
