@@ -1,13 +1,14 @@
-// Mini-game two: "The Final Treat" - build a spell from runes.
+// Mini-game three: "THE FINAL TREAT" - Beheeg helps Mared finish his certificate.
 //
-// Runes float in a violet arcane veil over the camera. The spell to cast is
-// shown at the top as a row of runes. Pinch a rune to grab it, carry it to
-// the matching circle in the spell row and let go: it snaps in. Correct
-// runes light up and adjacent correct runes are joined by flowing energy;
-// a wrong rune shakes and drifts away so you can try again. Complete three
-// spells of growing length to cast The Final Treat.
+// Magic seals float in a violet arcane veil over the camera. The part of the
+// certificate being completed is shown at the top as a row of seals. Pinch a
+// seal to grab it, carry it to its numbered circle and let go: it snaps in.
+// Correct seals light up and are joined by flowing energy; a wrong seal shakes
+// and drifts away. Three parts (the name, the signatures, the official seal)
+// complete Mared's certificate. Unlocked only after the first two wishes.
 #pragma once
 
+#include "game_events.h"
 #include "gestures.h"
 
 #include <glad/glad.h>
@@ -59,7 +60,11 @@ public:
     void renderFront(Ui& ui, const HandState* hands, size_t handCount, float aspect, float time);
 
     Phase phase() const { return phase_; }
-    bool listensForSnap() const { return phase_ == Phase::Intro || phase_ == Phase::Complete; }
+    float phaseTime() const { return phaseTime_; }
+    // When set, completing the game leads into the finale: no AGAIN button.
+    bool finale = true;
+    EventQueue& events() { return events_; }
+    bool listensForSnap() const { return phase_ == Phase::Intro || (phase_ == Phase::Complete && !finale); }
     bool blocksSwipe(int hand) const;
     int round() const { return round_; }
     const std::vector<Rune>& runes() const { return runes_; }
@@ -82,6 +87,8 @@ private:
     std::vector<Rune> runes_;
     std::vector<Slot> slots_;
     DwellButton button_;
+    EventQueue events_;
+    bool buttonWasHovered_ = false;
     float phaseTime_ = 0.0f, castTime_ = 0.0f, aspect_ = 16.0f / 9.0f;
     std::array<float, 2> pinchLost_{};
     std::string toast_;

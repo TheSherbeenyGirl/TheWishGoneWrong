@@ -13,19 +13,43 @@ This is an interactive AR prototype for the existing Ubuntu / C++ OpenGL project
   H2PK UDP packet. Pinch, open palm, fist and swipe are classified in C++ from
   the 21 landmarks, so the protocol did not change.
 - The story: **snap** -> soft particle smoke swirls up and the lamp materialises
-  through it -> the smoke clears -> the **lamp awakens** (warm glow, brighter
-  gold, a tremble and a golden energy pulse) -> **three portals** emerge from the
-  lamp -> rest a hand inside a portal for 1.5 s to enter it -> mini-game ->
-  **swipe up** to return to the portals.
-- Portals: gold **I Want to Rich Rich**, purple **The Final Treat**, and a blue
-  third portal that is locked ("Coming soon").
-- **I Want to Rich Rich** (in your mall): open your hand near the floating coins
-  and notes and they fly to it; carry coins to the treasure chest and notes to
-  the wallet. Both hands work at once. Make a fist to drop what you carry.
-- **The Final Treat**: pinch a rune to pick it up and drop it into its numbered
-  circle to match the spell at the top. Correct runes light up and energy flows
-  between neighbours; a wrong rune shakes and floats back so you can try
-  again. Three spells of 3, 4 and 5 runes.
+  through it -> the smoke clears -> **touch the lamp** to wake it (warm glow,
+  a tremble and a golden energy pulse) -> **eight portals** emerge from the
+  lamp -> rest a hand inside a playable portal for 1.5 s -> a short **narrator
+  cinematic** -> the portal swallows the view -> mini-game -> **swipe up** to
+  return to the portals.
+- The eight portals, each with its own shader, particles, frame and title:
+
+  | Portal | State |
+  |---|---|
+  | **RICH RICH** (gold, coins) | playable |
+  | **CUTIE PATPOTI** (rose gold, hearts) | playable |
+  | **THE FINAL TREAT** (violet, arcane seals) | locked until both games above are completed, then an unlock animation |
+  | **SO WHAT?** (Captain Micho's gym) | coming soon |
+  | **TOXIC MASCULINITY** (El Kabeer Awy, toxic green) | coming soon |
+  | **G&D** (H. Dabour, neon vinyl) | coming soon |
+  | **INDIAN BRODER** (saffron mandala) | coming soon |
+  | **LEH?** (football) | coming soon |
+
+  Touching a locked or coming-soon portal gives sound and visual feedback and
+  never starts a game. Completed portals carry a gold check badge.
+- **RICH RICH** (in your mall): the cashier serves one coin or note
+  at a time. **Make a fist** to pull it towards your hand, **open your hand** to
+  push it away; steer coins into the treasure chest and notes into the wallet.
+  12 pieces win.
+- **CUTIE PATPOTI**: hearts float up through a rose haze. Touch the pink
+  hearts with a fingertip to fill the love meter; golden hearts count double;
+  broken hearts take a point away. Fill the meter (14) to win.
+- **THE FINAL TREAT** (Beheeg helps Mared with his certificate): pinch a magic
+  seal and drop it into its numbered circle. Three parts: the name, the
+  signatures, the official seal. Completing it starts the **final cinematic**:
+  the certificate is stamped, the ending song plays (if you provide it) and
+  you choose PORTALS or RESTART.
+- Progress is kept for the session (`TWGW_PROGRESS=progress.txt` also saves it
+  between runs). `F10` resets it.
+- **Audio**: one AudioManager plays every sound effect, music track and
+  narrator line from `assets/audio/` by file name. See
+  [`assets/audio/AUDIO_MANIFEST.md`](assets/audio/AUDIO_MANIFEST.md).
 
 ## Important limitations (honest)
 
@@ -36,15 +60,18 @@ This uses a phone RGB camera, not a depth camera. Portal hovering, money attract
 - `src/model_viewer.cpp` – networking, lamp rendering, the story stages, autoplay
 - `src/gestures.*` – pinch / open / fist classification, swipe-up detector, dwell buttons
 - `src/particles.*` – the soft particle system (smoke, glow, sparks, motes)
-- `src/portals.*` – the three shader portals and dwell selection
-- `src/rich_game.*` – "I Want to Rich Rich"
-- `src/spell_game.*` – "The Final Treat"
+- `src/portals.*` – the eight shader portals, dwell selection, lock / unlock
+- `src/rich_game.*` – "RICH RICH"
+- `src/cutie_game.*` – "CUTIE PATPOTI"
+- `src/spell_game.*` – "THE FINAL TREAT"
+- `src/audio.*` – AudioManager and the cue table (every sound's file name)
+- `src/game_events.h` – events the games report (mapped to sounds in one place)
 - `src/ui.*`, `src/gfx.*` – SDF text, panels, rings, icons; shader helpers
 - `tests/gesture_tests.cpp` – gesture tests (no window or phone needed)
 - `assets/fonts/` – DejaVu fonts used by the UI (free licence included)
 - `python/phone_sender.py` – phone video, hand tracking and marker pose
 - `assets/models/lamp.glb` – the lamp
-- `assets/audio/1.wav` – narration played as the lamp is summoned (optional)
+- `assets/audio/` – sounds, music and narrator lines (see `AUDIO_MANIFEST.md`)
 
 ### The wish worlds
 
@@ -72,19 +99,22 @@ shader backdrop:
 | What | Where |
 |---|---|
 | Mall model | `assets/models/mall.glb` |
-| Smoke audio | `assets/audio/1.wav` |
-| Rich wish audio | `assets/audio/wish_rich.wav` (`wish rich.wav` also accepted) |
+| Sounds, music, narrator | `assets/audio/<name>.wav` or `.ogg`, names in `assets/audio/AUDIO_MANIFEST.md` |
 
-Audio must be WAV (PCM or float, any sample rate).
+`./build/model_viewer --audio-check` lists which sound files are present and
+which are missing; `./build/model_viewer --write-audio-manifest` regenerates the
+manifest. Volume while running: `F5`/`F6` music, `F7`/`F8` effects, `F9` mute.
+The old names `1.wav` (summon narration) and `wish_rich.wav` still work.
 
 **Quick testing without the phone:**
 
-- `TWGW_START=awaken|portals|rich|treat ./build/model_viewer` jumps ahead.
+- `TWGW_START=awaken|portals|unlock|rich|cutie|treat|ending ./build/model_viewer`
+  jumps ahead (`unlock` = portals with both first wishes done, so the unlock plays).
 - `TWGW_AUTOPLAY=1 ./build/model_viewer` plays the whole experience with
   synthetic hands that go through the same filters and gesture code as real
-  ones: snap, summon, portals, Rich Rich (including one wrong deposit), swipe
-  home, The Final Treat (including one wrong rune), swipe home, and the locked
-  portal. Add `TWGW_AUTOPLAY_QUIT=1` to close when it is done.
+  ones: snap, summon, lamp touch, a coming-soon and the locked portal (neither
+  opens), Rich Rich (one push, one wrong deposit), Cutie Patpoti, the unlock,
+  The Final Treat (one wrong seal), the ending and back to the portals. Add `TWGW_AUTOPLAY_QUIT=1` to close when it is done.
 - `TWGW_SCREENSHOT=shot.png` saves a frame after `TWGW_SCREENSHOT_AFTER`
   seconds (default 3) and quits; `TWGW_SHOTS=5,10,12.5` with
   `TWGW_SHOT_PREFIX=out/shot_` saves several; `TWGW_QUIT_AFTER=30` quits.
@@ -172,17 +202,22 @@ runs on the laptop itself.
 2. **Summoning.** Smoke swirls up from the marker (or the centre of the view
    without one), the lamp materialises inside it and the smoke clears.
 3. **Awakening.** The lamp glows, trembles and releases a golden pulse.
-4. **Portals.** Three portals rise out of the lamp. Point into a portal and
-   hold still: a ring fills over 1.5 s, then the portal swallows the view.
-   The blue portal stays locked. (`1` / `2` / `3` = test choice.)
-5. **I Want to Rich Rich.** Rest a hand on START (or snap). Open your hand near
-   the money to attract it, carry coins to the chest and notes to the wallet.
-   Deposit all 12 to win; AGAIN replays. (`Enter` = start/again.)
-6. **The Final Treat.** Rest a hand on START (or snap). Pinch a rune, carry it
-   to its numbered circle, open your fingers to drop it. Three spells.
-7. **Swipe up** in either game: move an open hand quickly from the bottom of
-   the view to the top. It is ignored while you pinch or carry something.
-   The hint at the bottom lights up as a swipe is recognised. (`H` = test home.)
+4. **Portals.** Eight portals rise out of the lamp. Point into a playable one
+   and hold still: a ring fills over 1.5 s. Locked / coming-soon portals shake
+   and play a "not yet" sound. (`1`-`8` = test touch, `U` = mark both games
+   done to test the unlock.)
+5. **Cinematic.** The world dims, the portal moves to the centre, the title,
+   a caption and the instruction appear while the narrator line plays; then
+   the portal swallows the view.
+6. **RICH RICH.** Rest a hand on START (or snap / `Enter`). Fist =
+   pull the money, open hand = push it. Coins to the chest, notes to the wallet.
+7. **CUTIE PATPOTI.** Touch the pink hearts, avoid the broken ones.
+8. **THE FINAL TREAT** (after both): pinch a seal, carry it to its numbered
+   circle, open your fingers to drop it. Three parts, then the ending.
+9. **Swipe up** in a game: move an open hand quickly from the bottom of the
+   view to the top. While you pull money it is refused with a short sound.
+   (`H` = test home.)
+10. **Ending.** Rest a hand on PORTALS or RESTART (`H` / `R`).
 
 Press `D` at any time to show landmarks, pinch ratio, finger count, open /
 fist / pinch state and marker corners.
@@ -209,7 +244,7 @@ fist / pinch state and marker corners.
 - **Pinch not recognised / triggers too easily:** press `D` and watch the pinch ratio; the thresholds are `pinchOn` / `pinchOff` in `src/gestures.h`.
 - **Swipe up not recognised:** start with the open hand low in the view and move it to the top in about half a second. Thresholds are set in `swipeParams` in `src/model_viewer.cpp` (defaults in `src/gestures.h`).
 - **Two-hand tracking costs too much CPU:** `TWGW_MAX_HANDS=1 python python/phone_sender.py`.
-- **Missing audio:** the renderer reports each missing WAV path at startup. The expected files are `assets/audio/1.wav` and `assets/audio/wish_rich.wav` (PCM or float WAV, any sample rate).
+- **Missing audio:** nothing breaks; the renderer lists every missing file at startup (`--audio-check` does the same without opening a window). Names and formats: `assets/audio/AUDIO_MANIFEST.md`.
 - **Lamp appears sideways:** the GLB's local axis differs from the current default model rotation. The rotation is deliberately centralized in `model_viewer.cpp`; tune the `glm::rotate(... -12 degrees ...)` line after checking the model's actual orientation.
 - **Port already in use:** stop the old sender/renderer with Ctrl+C and close any old app instances before restarting.
 
@@ -217,4 +252,4 @@ fist / pinch state and marker corners.
 
 1. Verify phone stream latency, two-hand tracking and camera orientation on the actual Android device.
 2. Tune the snap, pinch, swipe and dwell thresholds and the game difficulty during live phone testing.
-3. Add the audio files and design the third portal's wish.
+3. Add the audio files (see the manifest) and design the five COMING SOON wishes.

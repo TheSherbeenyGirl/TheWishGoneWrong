@@ -3,6 +3,9 @@
 // Snap -> soft particle smoke reveals the lamp -> the lamp awakens (glow,
 // tremble, golden pulse) -> three portals emerge -> rest a hand in a portal to
 // enter a mini-game -> swipe up to return to the portals.
+// Eight portals: two playable wishes, THE FINAL TREAT (unlocked after both),
+// five COMING SOON. A short narrator cinematic precedes every game; the
+// final treat leads into the ending. All sound goes through AudioManager.
 //
 // Networking is unchanged: camera TCP 5006, H2PK hands UDP 5005 (two hands),
 // ArUco pose UDP 5007, hand mask TCP 5008, discovery UDP 5010. Pinch, open
@@ -10,7 +13,7 @@
 //
 // Modules: gfx (shader helpers), ui (SDF text, panels, rings), particles,
 // gestures (pinch/open/fist, swipe-up, dwell buttons), portals, rich_game
-// ("I Want to Rich Rich"), spell_game ("The Final Treat").
+// ("RICH RICH"), spell_game ("The Final Treat").
 //
 // Keys (testing only): SPACE snap, 1/2/3 portal, ENTER start/again, H home,
 // M marker anchoring, D hand debug, O mask debug, T turntable, L light
@@ -65,6 +68,9 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb/stb_image.h>
 
+#include "audio.h"
+#include "cutie_game.h"
+#include "game_events.h"
 #include "gfx.h"
 #include "gestures.h"
 #include "particles.h"
@@ -1323,132 +1329,7 @@ void initQuad(){
     glGenVertexArrays(1,&emptyVao);
 }
 
-enum class SoundCue : size_t { Narration1=0, WishRich=1 };
-const std::array<std::vector<std::string>,2> SOUND_PATHS={{
-    {"assets/audio/1.wav"},
-    {"assets/audio/wish_rich.wav","assets/audio/wish rich.wav","assets/audio/wishrich.wav","assets/audio/wish-rich.wav"},
-}};
-struct AudioClip { std::vector<int16_t> stereo44100; };
-
-class AsyncAudioPlayer {
-public:
-    ~AsyncAudioPlayer(){ stop(); }
-    void loadAssets(){
-        for(size_t i=0;i<SOUND_PATHS.size();++i){
-            std::string found;
-            for(const auto& candidate:SOUND_PATHS[i]) if(std::ifstream(candidate).good()){ found=candidate; break; }
-            if(found.empty()) std::cerr<<"Audio not added yet: "<<SOUND_PATHS[i].front()<<" (that moment stays silent)\n";
-            else if(!loadWav(found,clips[i])) std::cerr<<"Audio asset unsupported or unreadable: "<<found<<" (use a PCM WAV)\n";
-            else { ready[i]=true; std::cout<<"Loaded audio "<<found<<"\n"; }
-        }
-        anyReady=std::any_of(ready.begin(),ready.end(),[](bool r){ return r; });
-    }
-    // Length of a loaded clip in seconds, or 0 if the clip is missing.
-    float duration(SoundCue cue) const {
-        const size_t i=static_cast<size_t>(cue);
-        return i<ready.size()&&ready[i]?float(clips[i].stereo44100.size()/2)/44100.0f:0.0f;
-    }
-    void start(){ if(anyReady&&!worker.joinable()) worker=std::thread(&AsyncAudioPlayer::run,this); }
-    void play(SoundCue cue){
-        const size_t i=static_cast<size_t>(cue);
-        if(i>=ready.size()||!ready[i]) return;
-        { std::lock_guard<std::mutex> lock(mutex); pending.push_back(i); }
-        wake.notify_one();
-    }
-    void stop(){
-        { std::lock_guard<std::mutex> lock(mutex); stopping=true; }
-        wake.notify_all();
-        if(worker.joinable()) worker.join();
-    }
-private:
-    static uint16_t u16(const std::vector<uint8_t>& b,size_t i){ return uint16_t(b[i])|(uint16_t(b[i+1])<<8); }
-    static uint32_t u32(const std::vector<uint8_t>& b,size_t i){ return uint32_t(b[i])|(uint32_t(b[i+1])<<8)|(uint32_t(b[i+2])<<16)|(uint32_t(b[i+3])<<24); }
-    static bool loadWav(const std::string& path,AudioClip& out){
-        std::ifstream file(path,std::ios::binary|std::ios::ate);
-        if(!file) return false;
-        const auto length=file.tellg();
-        if(length<44) return false;
-        std::vector<uint8_t> bytes(static_cast<size_t>(length));
-        file.seekg(0); file.read(reinterpret_cast<char*>(bytes.data()),length);
-        if(!file||std::memcmp(bytes.data(),"RIFF",4)!=0||std::memcmp(bytes.data()+8,"WAVE",4)!=0) return false;
-        uint16_t format=0,channels=0,bits=0; uint32_t rate=0;
-        size_t dataOffset=0,dataSize=0;
-        for(size_t at=12;at+8<=bytes.size();){
-            const uint32_t chunk=u32(bytes,at+4); const size_t body=at+8;
-            if(body+chunk>bytes.size()) return false;
-            if(std::memcmp(bytes.data()+at,"fmt ",4)==0&&chunk>=16){
-                format=u16(bytes,body); channels=u16(bytes,body+2); rate=u32(bytes,body+4); bits=u16(bytes,body+14);
-            }else if(std::memcmp(bytes.data()+at,"data",4)==0){ dataOffset=body; dataSize=chunk; }
-            at=body+chunk+(chunk&1u);
-        }
-        if((format!=1&&format!=3)||(channels<1||channels>2)||rate<8000||rate>192000||!dataSize) return false;
-        if(!((format==1&&(bits==8||bits==16||bits==24||bits==32))||(format==3&&bits==32))) return false;
-        const size_t bytesPerSample=bits/8, frameBytes=bytesPerSample*channels;
-        if(frameBytes==0||dataSize<frameBytes) return false;
-        const size_t srcFrames=dataSize/frameBytes;
-        const size_t dstFrames=std::max<size_t>(1,static_cast<size_t>(std::llround(double(srcFrames)*44100.0/double(rate))));
-        auto sample=[&](size_t frame,int channel){
-            const size_t offset=dataOffset+frame*frameBytes+std::min<size_t>(channel,channels-1)*bytesPerSample;
-            if(format==3){ float value=0; std::memcpy(&value,bytes.data()+offset,4); return std::clamp(value,-1.0f,1.0f); }
-            if(bits==8) return (float(bytes[offset])-128.0f)/128.0f;
-            if(bits==16){ const int16_t v=static_cast<int16_t>(u16(bytes,offset)); return float(v)/32768.0f; }
-            if(bits==24){ int32_t v=int32_t(bytes[offset])|(int32_t(bytes[offset+1])<<8)|(int32_t(bytes[offset+2])<<16); if(v&0x800000) v|=~0xffffff; return float(v)/8388608.0f; }
-            const int32_t v=static_cast<int32_t>(u32(bytes,offset)); return float(double(v)/2147483648.0);
-        };
-        out.stereo44100.resize(dstFrames*2);
-        for(size_t i=0;i<dstFrames;++i){
-            const double src=double(i)*double(rate)/44100.0;
-            const size_t lo=std::min<size_t>(static_cast<size_t>(src),srcFrames-1), hi=std::min(lo+1,srcFrames-1);
-            const float mix=float(src-double(lo));
-            for(int ch=0;ch<2;++ch){
-                const int inCh=channels==1?0:ch;
-                const float v=sample(lo,inCh)*(1.0f-mix)+sample(hi,inCh)*mix;
-                out.stereo44100[i*2+ch]=static_cast<int16_t>(std::clamp(v,-1.0f,1.0f)*32767.0f);
-            }
-        }
-        return true;
-    }
-    struct Voice { size_t clip=0,frame=0; };
-    void run(){
-        snd_pcm_t* pcm=nullptr;
-        int rc=snd_pcm_open(&pcm,"default",SND_PCM_STREAM_PLAYBACK,0);
-        if(rc<0){ std::cerr<<"Audio output unavailable: "<<snd_strerror(rc)<<"\n"; return; }
-        rc=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,60000);
-        if(rc<0){ std::cerr<<"Audio device setup failed: "<<snd_strerror(rc)<<"\n"; snd_pcm_close(pcm); return; }
-        constexpr size_t frames=512;
-        std::array<int,frames*2> mixed{};
-        std::array<int16_t,frames*2> output{};
-        std::vector<Voice> voices;
-        while(true){
-            {
-                std::unique_lock<std::mutex> lock(mutex);
-                wake.wait_for(lock,std::chrono::milliseconds(4),[&]{return stopping||!pending.empty();});
-                while(!pending.empty()){ voices.push_back({pending.front(),0}); pending.pop_front(); }
-                if(stopping) break;
-            }
-            if(voices.empty()) continue;
-            mixed.fill(0);
-            for(auto it=voices.begin();it!=voices.end();){
-                const auto& clip=clips[it->clip].stereo44100;
-                const size_t available=clip.size()/2-it->frame, count=std::min(frames,available);
-                for(size_t f=0;f<count;++f){ mixed[f*2]+=clip[(it->frame+f)*2]; mixed[f*2+1]+=clip[(it->frame+f)*2+1]; }
-                it->frame+=count;
-                if(it->frame>=clip.size()/2) it=voices.erase(it); else ++it;
-            }
-            for(size_t i=0;i<output.size();++i) output[i]=static_cast<int16_t>(std::clamp(mixed[i],-32768,32767));
-            snd_pcm_sframes_t written=snd_pcm_writei(pcm,output.data(),frames);
-            if(written<0){ rc=snd_pcm_recover(pcm,static_cast<int>(written),1); if(rc<0) std::cerr<<"Audio playback error: "<<snd_strerror(rc)<<"\n"; }
-        }
-        snd_pcm_drop(pcm); snd_pcm_close(pcm);
-    }
-    std::array<AudioClip,2> clips;
-    std::array<bool,2> ready{};
-    bool anyReady=false,stopping=false;
-    std::mutex mutex;
-    std::condition_variable wake;
-    std::deque<size_t> pending;
-    std::thread worker;
-};
+// Sound: see audio.h / audio.cpp (AudioManager). Files live in assets/audio/.
 
 // Listens to the default microphone for the sharp click of a finger snap.
 // A snap is a very short, bright transient: the high-passed loudness of one
@@ -1941,10 +1822,12 @@ void drawTransitionVeil(float lo,float hi,float time,float aspect,glm::vec3 tint
 // ============================================================== story ===
 // WaitSnap -> Summon (smoke reveals the lamp, then clears) -> WaitTouch (the
 // lamp sits dark until a hand touches it; holding the touch charges it) -> Awaken (glow,
-// shake, golden pulse) -> Portals (three portals; rest a hand in one) ->
-// EnterGame (the portal swallows the view) -> RichRich / FinalTreat.
+// shake, golden pulse) -> Portals (eight portals; rest a hand in a playable one) ->
+// Cinematic (narrator intro) -> EnterGame (the portal swallows the view) ->
+// RichRich / CutiePatpoti / FinalTreat. Completing THE FINAL TREAT -> Ending.
 // Swiping up in a game -> GoHome (rising veil) -> Portals.
-enum class Stage { WaitSnap, Summon, WaitTouch, Awaken, Portals, EnterGame, RichRich, FinalTreat, GoHome };
+enum class Stage { WaitSnap, Summon, WaitTouch, Awaken, Portals, Cinematic, EnterGame, RichRich, CutiePatpoti, FinalTreat,
+                   Ending, GoHome };
 const char* stageName(Stage s){
     switch(s){
         case Stage::WaitSnap: return "wait for snap";
@@ -1952,9 +1835,12 @@ const char* stageName(Stage s){
         case Stage::WaitTouch: return "touch the lamp";
         case Stage::Awaken: return "lamp awakening";
         case Stage::Portals: return "portals";
+        case Stage::Cinematic: return "cinematic intro";
         case Stage::EnterGame: return "entering portal";
-        case Stage::RichRich: return "I Want to Rich Rich";
-        case Stage::FinalTreat: return "The Final Treat";
+        case Stage::RichRich: return "RICH RICH";
+        case Stage::CutiePatpoti: return "CUTIE PATPOTI";
+        case Stage::FinalTreat: return "THE FINAL TREAT";
+        case Stage::Ending: return "final cinematic";
         case Stage::GoHome: return "returning home";
     }
     return "?";
@@ -1966,6 +1852,10 @@ constexpr float TOUCH_CHARGE_SECONDS=0.7f;   // hand on the lamp this long wakes
 constexpr float AWAKEN_SECONDS=3.4f, AWAKEN_PULSE_AT=2.1f;
 constexpr float GO_HOME_COVER_SECONDS=0.45f, GO_HOME_REVEAL_SECONDS=0.6f;
 constexpr float SCENE_INTRO_SECONDS=1.8f;
+// Cinematic before a game: at least this long, longer if the narrator line is (capped).
+constexpr float CINEMATIC_MIN_SECONDS=4.2f, CINEMATIC_MAX_SECONDS=9.0f, CINEMATIC_NARRATOR_AT=0.9f;
+constexpr float FINALE_DELAY_SECONDS=2.8f;   // THE FINAL TREAT complete -> ending
+constexpr float ENDING_STAMP_AT=2.2f, ENDING_BUTTONS_AT=4.5f;
 constexpr float FALLBACK_PORTAL_LAMP_Y=-0.66f, FALLBACK_PORTAL_LAMP_SCALE=0.62f;
 const glm::vec3 LAMP_GLOW_COLOR(1.0f,0.68f,0.26f);
 
@@ -2007,8 +1897,10 @@ struct AutoplayBot {
     Stage lastStage=Stage::WaitSnap; float stageTime=0.0f;
     int portalVisits=0, treatStep=0, swipeStep=0, targetRune=-1;
     float stepTime=0.0f;
-    bool wrongRuneDone=false, wrongMoneyDone=false;
-    glm::vec2 palmOffset{0.0f}, pinchOffset{0.0f};
+    bool wrongRuneDone=false, wrongMoneyDone=false, pushDone=false;
+    int richStep=0; float pushStartY=0.0f;
+    int pokeStep=0;   // 0 touch a COMING SOON portal, 1 touch the locked one, 2 play
+    glm::vec2 palmOffset{0.0f}, pinchOffset{0.0f}, indexOffset{0.0f};
     static constexpr float HAND_SIZE=0.11f;
 
     void setPose(HandPose p){ if(p!=poseB){ poseA=poseB; poseB=p; blend=0.0f; } }
@@ -2018,6 +1910,7 @@ struct AutoplayBot {
         const Landmarks pinch=makeSyntheticHand({0.5f,0.5f},HAND_SIZE,aspect,HandPose::Pinch);
         palmOffset=mean(open)-glm::vec2(0.5f);
         pinchOffset=(glm::vec2(pinch[4])+glm::vec2(pinch[8]))*0.5f-glm::vec2(0.5f);
+        indexOffset=glm::vec2(open[8])-glm::vec2(0.5f);
     }
     bool arrived() const { return glm::length(goal-center)<0.004f; }
     bool swipe(float dt){   // returns true when the swipe motion has finished
@@ -2029,7 +1922,8 @@ struct AutoplayBot {
         return false;
     }
     void update(float dt,Stage stage,float aspect,glm::vec2 lampTarget,const PortalManager& portals,
-                const RichRichGame& rich,const FinalTreatGame& treat,Hand out[2]){
+                const RichRichGame& rich,const CutiePatpotiGame& cutie,const FinalTreatGame& treat,
+                const DwellButton& endButton,Hand out[2]){
         if(stage!=lastStage){
             if(stage==Stage::EnterGame) ++portalVisits;
             lastStage=stage; stageTime=0.0f; swipeStep=0; stepTime=0.0f; treatStep=0; targetRune=-1; speed=0.9f;
@@ -2051,50 +1945,84 @@ struct AutoplayBot {
                 setPose(HandPose::Open); speed=0.6f;
                 goal=stageTime>1.5f?lampTarget-palmOffset:glm::vec2(0.80f,0.95f);
                 break;
-            case Stage::Portals: case Stage::EnterGame: {
+            case Stage::Portals: case Stage::Cinematic: case Stage::EnterGame: {
                 setPose(HandPose::Open);
-                if(stage==Stage::Portals&&portals.ready()&&portals.selected()<0){
-                    const int target=std::min(portalVisits,2);
-                    goal=portals.portal(target).pos-palmOffset;
-                    if(target==2&&portals.portal(2).lockedHover>2.6f&&!finished){
-                        finished=true; std::cout<<"[autoplay] locked portal stayed sealed; run complete\n";
+                if(stage==Stage::Portals&&portals.ready()&&portals.selected()<0&&!portals.unlocking()){
+                    int target=-1;
+                    if(pokeStep==0) target=int(PortalId::SoWhat);          // a COMING SOON portal must not open
+                    else if(pokeStep==1) target=int(PortalId::FinalTreat); // nor the locked one
+                    else if(!portals.portal(0).completed) target=0;
+                    else if(!portals.portal(1).completed) target=1;
+                    else if(!portals.portal(2).completed&&portals.portal(2).playable()) target=2;
+                    if(target>=0){ speed=0.8f; goal=portals.portal(target).pos-palmOffset; }
+                    else goal=glm::vec2(0.5f,0.92f);
+                    if(pokeStep<2&&portals.portal(target).touchTime>1.6f){
+                        std::cout<<"[autoplay] "<<portals.portal(target).title<<" was touched and did NOT open (ok)\n";
+                        ++pokeStep;
+                    }
+                    if(target<0&&portals.portal(2).completed&&!finished){
+                        finished=true; std::cout<<"[autoplay] all three wishes completed and back at the portals; run complete\n";
                     }
                 }else if(stage==Stage::Portals) goal=glm::vec2(0.5f,0.92f);
                 second=handFromLandmarks(makeSyntheticHand({0.90f,0.88f},HAND_SIZE,aspect,HandPose::Fist),0.9f);
                 break;
             }
+            case Stage::CutiePatpoti: {
+                setPose(HandPose::Open);
+                if(cutie.phase()==CutiePatpotiGame::Phase::Intro){ goal=cutie.button().center-palmOffset; break; }
+                if(cutie.phase()==CutiePatpotiGame::Phase::Complete){
+                    if(cutie.phaseTime()>2.0f) swipe(dt); else goal=glm::vec2(0.84f,0.92f);
+                    break;
+                }
+                speed=1.1f;
+                const glm::vec2 tip=center+indexOffset;
+                const CutiePatpotiGame::Heart* best=nullptr; float bestD=1e9f;
+                for(const auto& h:cutie.hearts()){
+                    if(!h.active||h.pop>=0.0f||h.kind==CutiePatpotiGame::HeartKind::Broken||h.pos.y>0.9f||h.pos.y<0.14f) continue;
+                    const float d=aspectDistance(tip,h.pos,aspect);
+                    if(d<bestD){ bestD=d; best=&h; }
+                }
+                if(best) goal=best->pos+best->vel*0.12f-indexOffset;
+                break;
+            }
+            case Stage::Ending:
+                setPose(HandPose::Open); speed=0.7f;
+                goal=stageTime>ENDING_BUTTONS_AT+0.4f?endButton.center-palmOffset:glm::vec2(0.20f,0.97f);
+                break;
             case Stage::RichRich: {
                 if(rich.phase()!=RichRichGame::Phase::Playing){
                     if(rich.phase()==RichRichGame::Phase::Complete&&stageTime>2.0f){ swipe(dt); break; }
                     goal=rich.phase()==RichRichGame::Phase::Intro?rich.button().center-palmOffset:glm::vec2(0.84f,0.92f);
                     setPose(HandPose::Open); break;
                 }
-                setPose(HandPose::Open);
-                int carried=0; bool coin=false;
-                for(const auto& it:rich.items()){
-                    if(it.active&&it.state==RichRichGame::ItemState::Rejected) wrongMoneyDone=true;
-                    if(it.active&&it.state==RichRichGame::ItemState::Attracted&&it.holder==0){ ++carried; coin=it.coin; }
+                const RichRichGame::Item* live=nullptr;
+                for(const auto& it:rich.items())
+                    if(it.active&&it.state==RichRichGame::ItemState::Live) live=&it;
+                if(!live){ setPose(HandPose::Pinch); goal=glm::vec2(0.5f,0.30f)-palmOffset; richStep=0; break; }   // pinch: no force
+                if(live->shake>0.5f&&!wrongMoneyDone){ wrongMoneyDone=true; std::cout<<"[autoplay] wrong target bounced the money back\n"; }
+                const glm::vec2 palm=center+palmOffset;
+                stepTime+=dt;
+                if(!pushDone){
+                    // Once: open hand just below the money pushes it upward.
+                    if(richStep==0){ setPose(HandPose::Pinch); speed=0.9f; goal=live->pos+glm::vec2(0.0f,0.16f)-palmOffset;
+                                     if(arrived()){ richStep=1; stepTime=0.0f; pushStartY=live->pos.y; setPose(HandPose::Open); } }
+                    else if(stepTime>0.8f){ pushDone=true; richStep=0;
+                        std::cout<<"[autoplay] open hand pushed the money "<<(pushStartY-live->pos.y>0.03f?"away (ok)":"NOT AWAY")
+                                 <<", moved "<<(pushStartY-live->pos.y)<<"\n"; }
+                    break;
                 }
-                if(carried>0){
-                    int t=coin?0:1;
-                    if(!wrongMoneyDone&&coin) t=1;   // once, on purpose, try the wrong place
-                    goal=rich.targets()[t].pos-palmOffset;
-                }else{
-                    float best=1e9f; glm::vec2 at=glm::vec2(0.5f,0.5f);
-                    for(const auto& it:rich.items()){
-                        if(!it.active||(it.state!=RichRichGame::ItemState::Floating)) continue;
-                        const float d=aspectDistance(it.pos,center+palmOffset,aspect);
-                        if(d<best){ best=d; at=it.pos; }
-                    }
-                    goal=at-palmOffset;
-                }
+                int t=live->coin?0:1;
+                if(!wrongMoneyDone&&live->coin) t=1;   // once, on purpose, the wrong place
+                const float d=aspectDistance(palm,live->pos,aspect);
+                setPose(HandPose::Fist);
+                if(d>0.05f){ speed=0.7f; goal=live->pos-palmOffset; }               // reach the money with a fist
+                else { speed=0.45f; goal=rich.targets()[t].pos-palmOffset; }        // drag it to the target
                 break;
             }
             case Stage::FinalTreat: {
                 if(treat.phase()==FinalTreatGame::Phase::Intro){ setPose(HandPose::Open); goal=treat.button().center-palmOffset; break; }
-                if(treat.phase()==FinalTreatGame::Phase::Complete){
-                    if(stageTime>1.5f) swipe(dt);
-                    else { setPose(HandPose::Open); goal=glm::vec2(0.84f,0.92f); }
+                if(treat.phase()==FinalTreatGame::Phase::Complete){   // the ending starts by itself
+                    setPose(HandPose::Open); goal=glm::vec2(0.84f,0.92f);
                     break;
                 }
                 if(treat.phase()==FinalTreatGame::Phase::Casting){ setPose(HandPose::Open); goal=glm::vec2(0.5f,0.92f); treatStep=0; break; }
@@ -2202,9 +2130,185 @@ void drawPromptPill(Ui& ui,const std::string& text,float time,float alpha){
     t.glowWidth=6.0f*s; t.shadow.a*=alpha; t.tracking=0.02f;
     ui.text(Font::Title,text,c,24.0f*s,Align::Center,t);
 }
+
+// ============================================================ progress ===
+// Which wishes are done. Kept for the whole session; with TWGW_PROGRESS=file
+// it is also saved to and loaded from that file between runs.
+struct Progress { bool rich=false, cutie=false, treat=false, unlockShown=false; };
+Progress loadProgress(const char* path){
+    Progress p;
+    if(!path) return p;
+    std::ifstream in(path); std::string key; int v=0;
+    while(in>>key>>v){
+        if(key=="rich") p.rich=v; else if(key=="cutie") p.cutie=v;
+        else if(key=="treat") p.treat=v; else if(key=="unlock_shown") p.unlockShown=v;
+    }
+    return p;
+}
+void saveProgress(const char* path,const Progress& p){
+    if(!path) return;
+    std::ofstream out(path);
+    out<<"rich "<<p.rich<<"\ncutie "<<p.cutie<<"\ntreat "<<p.treat<<"\nunlock_shown "<<p.unlockShown<<"\n";
+}
+
+// ========================================================== cinematics ===
+// Captions in the cinematic before each playable wish. They are the game's own
+// short descriptions, not quotes from the film; the narrator file (if provided)
+// plays alongside them.
+struct WishStory { const char* kicker; const char* tagline; const char* instruction; Cue narrator; Cue music; };
+const WishStory& wishStory(int portal){
+    static const WishStory STORIES[3]={
+        {"WISH ONE","Beheeg wants money. Lots and lots of money.",
+         "Fist pulls the money  \xE2\x80\xA2  Open hand pushes it",Cue::NarratorRichIntro,Cue::MusicRich},
+        {"WISH TWO","Beheeg wants to win her heart.",
+         "Touch the pink hearts  \xE2\x80\xA2  Avoid the broken ones",Cue::NarratorCutieIntro,Cue::MusicCutie},
+        {"THE LAST WISH","This time Beheeg helps Mared with his certificate.",
+         "Pinch a seal  \xE2\x80\xA2  Place it in its numbered circle",Cue::NarratorTreatIntro,Cue::MusicFinalTreat},
+    };
+    return STORIES[std::clamp(portal,0,2)];
+}
+float cinematicLength(const AudioManager& audio,int portal){
+    const float voice=audio.duration(wishStory(portal).narrator);
+    return std::clamp(CINEMATIC_NARRATOR_AT+voice+0.8f,CINEMATIC_MIN_SECONDS,CINEMATIC_MAX_SECONDS);
+}
+void letterbox(Ui& ui,float amount){
+    if(amount<=0.0f) return;
+    const glm::vec2 W=ui.size();
+    const float h=W.y*0.11f*amount;
+    PanelStyle bar; bar.top=bar.bottom=glm::vec4(0.0f,0.0f,0.0f,0.96f); bar.border=glm::vec4(0.0f); bar.borderWidth=0.0f;
+    bar.shadow=0.0f;
+    ui.panel(glm::vec2(W.x*0.5f,h*0.5f-1.0f),glm::vec2(W.x*0.5f+4.0f,h*0.5f+1.0f),0.0f,bar);
+    ui.panel(glm::vec2(W.x*0.5f,W.y-h*0.5f+1.0f),glm::vec2(W.x*0.5f+4.0f,h*0.5f+1.0f),0.0f,bar);
+}
+// Overlay of the cinematic (the portal close-up itself is drawn by PortalManager).
+void drawCinematic(Ui& ui,float t,float length,const Portal& p,int portal,float time){
+    const WishStory& st=wishStory(portal);
+    const glm::vec2 W=ui.size(); const float s=ui.scale();
+    const float out=1.0f-smooth01(length-0.4f,length,t);
+    letterbox(ui,smooth01(0.0f,0.6f,t));
+    const glm::vec3 tint=glm::mix(p.rim,glm::vec3(1.0f),0.25f);
+    TextStyle kick; kick.color=glm::vec4(tint,0.9f*smooth01(0.4f,0.8f,t)*out); kick.tracking=0.35f; kick.shadow.a=0.0f;
+    ui.text(Font::Bold,st.kicker,glm::vec2(W.x*0.5f,W.y*0.058f),14.0f*s,Align::Center,kick);
+    const float ta=smooth01(0.6f,1.1f,t)*out;
+    const float rise=(1.0f-smooth01(0.6f,1.2f,t))*14.0f*s;
+    TextStyle title; title.color=glm::vec4(1.0f,0.97f,0.92f,ta); title.glow=glm::vec4(p.rim,0.75f*ta);
+    title.glowWidth=10.0f*s; title.tracking=0.05f; title.shadow.a*=ta;
+    ui.text(Font::Title,p.title,glm::vec2(W.x*0.5f,W.y*0.175f+rise),44.0f*s,Align::Center,title);
+    TextStyle tag; tag.color=glm::vec4(1.0f,1.0f,1.0f,0.95f*smooth01(1.2f,1.7f,t)*out); tag.shadow.a*=tag.color.a;
+    if(tag.color.a>0.0f){   // subtitle band, so the caption stays readable over the lamp
+        PanelStyle band; band.top=band.bottom=glm::vec4(0.0f,0.0f,0.0f,0.55f*tag.color.a); band.border=glm::vec4(0.0f);
+        band.shadow=0.0f;
+        const float half=ui.measure(Font::Body,st.tagline,22.0f*s)*0.5f+22.0f*s;
+        ui.panel(glm::vec2(W.x*0.5f,W.y*0.745f),glm::vec2(half,19.0f*s),19.0f*s,band);
+    }
+    ui.text(Font::Body,st.tagline,glm::vec2(W.x*0.5f,W.y*0.745f),22.0f*s,Align::Center,tag);
+    const float ia=smooth01(2.0f,2.5f,t)*out;
+    if(ia>0.0f){
+        const glm::vec2 c(W.x*0.5f,W.y*0.825f);
+        const float half=ui.measure(Font::Bold,st.instruction,17.0f*s)*0.5f+28.0f*s;
+        PanelStyle ps; ps.top=glm::vec4(0.06f,0.04f,0.10f,0.78f*ia); ps.bottom=glm::vec4(0.02f,0.02f,0.05f,0.82f*ia);
+        ps.border=glm::vec4(tint,0.6f*ia); ps.glow=glm::vec4(p.rim,0.3f*ia*(0.6f+0.4f*std::sin(time*3.0f))); ps.shadow=0.3f*ia;
+        ui.panel(c,glm::vec2(half,20.0f*s),20.0f*s,ps);
+        TextStyle it; it.color=glm::vec4(1.0f,0.95f,0.85f,ia); it.shadow.a*=ia;
+        ui.text(Font::Bold,st.instruction,c,17.0f*s,Align::Center,it);
+    }
+}
+// The ending: certificate, stamp, final message and the two choices.
+void drawEnding(Ui& ui,float t,float time,const DwellButton& toPortals,const DwellButton& restart){
+    const glm::vec2 W=ui.size(); const float s=ui.scale();
+    const float in=smooth01(0.0f,1.2f,t);
+    ui.veil(glm::vec4(0.10f,0.05f,0.12f,0.80f)*in,glm::vec4(0.03f,0.01f,0.04f,0.88f)*in);
+    letterbox(ui,smooth01(0.0f,0.8f,t)*0.7f);
+    // Light rays behind the certificate.
+    ui.glow(W*glm::vec2(0.5f,0.42f),W.y*(0.55f+0.04f*std::sin(time*1.3f)),glm::vec4(1.0f,0.78f,0.40f,0.30f*in));
+    // The certificate slides up and settles.
+    const float e=1.0f-std::pow(1.0f-smooth01(0.4f,1.6f,t),3.0f);
+    if(e>0.0f){
+        const glm::vec2 c=W*glm::vec2(0.5f,0.43f)+glm::vec2(0.0f,(1.0f-e)*W.y*0.5f);
+        const glm::vec2 half=glm::vec2(290.0f,165.0f)*s;
+        PanelStyle paper; paper.top=glm::vec4(1.0f,0.97f,0.88f,0.98f*e); paper.bottom=glm::vec4(0.95f,0.88f,0.72f,0.98f*e);
+        paper.border=glm::vec4(0.72f,0.52f,0.20f,e); paper.borderWidth=3.0f*s; paper.glow=glm::vec4(1.0f,0.8f,0.4f,0.5f*e);
+        paper.glowRadius=28.0f*s; paper.shadow=0.6f*e;
+        ui.panel(c,half,14.0f*s,paper);
+        PanelStyle inner=paper; inner.top=inner.bottom=glm::vec4(0.0f); inner.border=glm::vec4(0.72f,0.52f,0.20f,0.6f*e);
+        inner.borderWidth=1.2f*s; inner.glow=glm::vec4(0.0f); inner.shadow=0.0f;
+        ui.panel(c,half-glm::vec2(12.0f*s),8.0f*s,inner);
+        TextStyle head; head.color=glm::vec4(0.36f,0.20f,0.05f,e); head.shadow=glm::vec4(0.0f); head.tracking=0.18f;
+        ui.text(Font::Title,"CERTIFICATE",c+glm::vec2(0.0f,-118.0f*s),34.0f*s,Align::Center,head);
+        TextStyle body; body.color=glm::vec4(0.30f,0.20f,0.10f,0.9f*e); body.shadow=glm::vec4(0.0f);
+        ui.text(Font::Body,"proudly awarded to",c+glm::vec2(0.0f,-76.0f*s),15.0f*s,Align::Center,body);
+        TextStyle name=head; name.tracking=0.08f; name.color=glm::vec4(0.22f,0.10f,0.02f,e);
+        ui.text(Font::Title,"MARED",c+glm::vec2(0.0f,-30.0f*s),50.0f*s,Align::Center,name);
+        ui.text(Font::Body,"with a little magical help from Beheeg",c+glm::vec2(0.0f,18.0f*s),15.0f*s,Align::Center,body);
+        // Signature line.
+        PanelStyle line; line.top=line.bottom=glm::vec4(0.36f,0.22f,0.08f,0.7f*e); line.border=glm::vec4(0.0f); line.shadow=0.0f;
+        const glm::vec2 sig=c+glm::vec2(-140.0f*s,92.0f*s);
+        ui.panel(sig,glm::vec2(90.0f*s,0.8f*s),0.5f*s,line);
+        TextStyle sigText=body; sigText.color.a=0.85f*e*smooth01(1.4f,1.9f,t);
+        ui.text(Font::Title,"Beheeg",sig+glm::vec2(0.0f,-16.0f*s),22.0f*s,Align::Center,sigText);
+        ui.text(Font::Body,"the genie's friend",sig+glm::vec2(0.0f,14.0f*s),11.0f*s,Align::Center,body);
+        // The stamp lands.
+        if(t>=ENDING_STAMP_AT){
+            const float u=t-ENDING_STAMP_AT;
+            const float scale=1.0f+1.6f*std::exp(-u*14.0f);
+            const float a=std::min(1.0f,u*8.0f)*e;
+            const glm::vec2 sc=c+glm::vec2(150.0f*s,78.0f*s);
+            const float r=54.0f*s*scale;
+            ui.disc(sc,r,glm::vec4(0.85f,0.12f,0.12f,0.18f*a),glm::vec4(0.75f,0.08f,0.08f,0.25f*a),
+                    glm::vec4(0.78f,0.10f,0.10f,0.95f*a),3.0f*s,0.0f,glm::vec4(0.0f));
+            ui.ring(sc,r*0.80f,1.6f*s,glm::vec4(0.78f,0.10f,0.10f,0.9f*a));
+            TextStyle st; st.color=glm::vec4(0.75f,0.08f,0.08f,a); st.shadow=glm::vec4(0.0f); st.tracking=0.06f;
+            ui.text(Font::Bold,"APPROVED",sc,11.5f*s*scale,Align::Center,st);
+            if(u<0.5f) ui.ring(sc,r*(1.0f+u*4.0f),4.0f*s*(1.0f-u*2.0f),glm::vec4(1.0f,0.85f,0.5f,(1.0f-u*2.0f)*e),10.0f*s);
+        }
+    }
+    // Title and final message.
+    const float ta=smooth01(2.6f,3.2f,t);
+    TextStyle title; title.color=glm::vec4(1.0f,0.93f,0.74f,ta); title.glow=glm::vec4(1.0f,0.72f,0.30f,0.7f*ta);
+    title.glowWidth=10.0f*s; title.tracking=0.08f; title.shadow.a*=ta;
+    ui.text(Font::Title,"THE WISH GONE WRONG",W*glm::vec2(0.5f,0.075f),34.0f*s,Align::Center,title);
+    const float ma=smooth01(3.0f,3.6f,t);
+    TextStyle msg; msg.color=glm::vec4(1.0f,0.97f,0.92f,ma); msg.shadow.a*=ma;
+    ui.text(Font::Body,"Every wish came true... in its own way.",W*glm::vec2(0.5f,0.715f),21.0f*s,Align::Center,msg);
+    TextStyle thanks=msg; thanks.color=glm::vec4(1.0f,0.85f,0.55f,0.9f*ma);
+    ui.text(Font::Bold,"Thank you for playing!",W*glm::vec2(0.5f,0.76f),16.0f*s,Align::Center,thanks);
+    // Choices.
+    const float ba=smooth01(ENDING_BUTTONS_AT,ENDING_BUTTONS_AT+0.5f,t);
+    if(ba<=0.0f) return;
+    const DwellButton* buttons[2]={&toPortals,&restart};
+    const char* labels[2]={"PORTALS","RESTART"};
+    const char* hints[2]={"Back to the portals","Start the story again"};
+    for(int i=0;i<2;++i){
+        const DwellButton& b=*buttons[i];
+        const glm::vec2 bc=ui.uvToPx(b.center);
+        const float br=b.radius*W.y*(1.0f+0.08f*b.hover);
+        ui.disc(bc,br,glm::vec4(1.0f,0.92f,0.62f,ba),glm::vec4(0.88f,0.60f,0.18f,ba),glm::vec4(1.0f,0.97f,0.85f,ba),2.0f*s,
+                14.0f*s,glm::vec4(1.0f,0.75f,0.3f,(0.4f+0.5f*b.hover)*ba));
+        ui.ring(bc,br*1.25f,5.0f*s,glm::vec4(1.0f,1.0f,1.0f,0.2f*ba));
+        ui.ring(bc,br*1.25f,6.0f*s,glm::vec4(1.0f,0.95f,0.8f,ba),10.0f*s,0.0f,b.progress);
+        TextStyle bt; bt.color=glm::vec4(0.28f,0.14f,0.02f,ba); bt.shadow=glm::vec4(0.0f);
+        ui.text(Font::Bold,labels[i],bc,14.0f*s,Align::Center,bt);
+        TextStyle ht; ht.color=glm::vec4(1.0f,1.0f,1.0f,0.75f*ba); ht.shadow.a*=ba;
+        ui.text(Font::Body,hints[i],bc+glm::vec2(0.0f,br*1.25f+14.0f*s),13.0f*s,Align::Center,ht);
+    }
+}
 }  // namespace
 
-int main(){
+int main(int argc,char** argv){
+    // Audio tools that run without a window.
+    for(int i=1;i<argc;++i){
+        const std::string arg=argv[i];
+        if(arg=="--write-audio-manifest"){
+            const std::string path=i+1<argc?argv[i+1]:"assets/audio/AUDIO_MANIFEST.md";
+            const auto dir=std::filesystem::path(path).parent_path();
+            std::error_code ec;
+            if(!dir.empty()) std::filesystem::create_directories(dir,ec);
+            if(!writeAudioManifest(path)){ std::cerr<<"Cannot write "<<path<<"\n"; return 1; }
+            std::cout<<"Wrote "<<path<<"\n";
+            return 0;
+        }
+        if(arg=="--audio-check"){ AudioManager check; check.init(); check.shutdown(); return 0; }
+    }
     if(!glfwInit()){ std::cerr<<"GLFW init failed\n"; return 1; }
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR,4); glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR,6);
     glfwWindowHint(GLFW_OPENGL_PROFILE,GLFW_OPENGL_CORE_PROFILE);
@@ -2243,12 +2347,14 @@ int main(){
     portals.initGL();
     RichRichGame rich;
     rich.initGL();
+    CutiePatpotiGame cutie;
+    cutie.initGL();
     FinalTreatGame treat;
     treat.initGL();
+    treat.finale=true;
     std::cout<<"Shaders: "<<(gfx::shaderErrorCount()==0?"all compiled and linked":"ERRORS (see above)")<<"\n";
-    AsyncAudioPlayer audio;
-    audio.loadAssets();
-    audio.start();
+    AudioManager audio;
+    audio.init();
     SnapListener snapListener;
     snapListener.start();
     uint32_t seenSnapCount=0;
@@ -2330,6 +2436,70 @@ int main(){
     const bool autoplayQuit=std::getenv("TWGW_AUTOPLAY_QUIT")!=nullptr;
     if(bot.enabled){ bot.calibrate(float(WINDOW_W)/float(WINDOW_H)); std::cout<<"[autoplay] synthetic hands are driving the experience\n"; }
 
+    // Progression: RICH RICH and CUTIE PATPOTI open THE FINAL TREAT.
+    const char* progressPath=std::getenv("TWGW_PROGRESS");
+    Progress progress=loadProgress(progressPath);
+    auto applyProgress=[&](){
+        portals.setCompleted(PortalId::RichRich,progress.rich);
+        portals.setCompleted(PortalId::CutiePatpoti,progress.cutie);
+        portals.setCompleted(PortalId::FinalTreat,progress.treat);
+        if(!portals.unlocking())
+            portals.setState(PortalId::FinalTreat,progress.rich&&progress.cutie&&progress.unlockShown?PortalState::Playable
+                                                                                                    :PortalState::Locked);
+        portals.setLockHint("RICH RICH",progress.rich,"CUTIE PATPOTI",progress.cutie);
+    };
+    applyProgress();
+    bool returnWithCompletion=false, pendingCompleteSound=false, restartAfterHome=false;
+    float finaleTimer=-1.0f;
+    // Cinematic, ending and sound bookkeeping.
+    float cinematicSeconds=CINEMATIC_MIN_SECONDS, endingClock=0.0f, dimSent=1.0f;
+    bool cinematicVoiced=false, endingVoiced=false, endingStamped=false, ambienceOn=false;
+    bool materializePlayed=false, shakePlayed=false, wasTouching=false;
+    DwellButton endPortals, endRestart;
+    endPortals.center={0.38f,0.865f}; endRestart.center={0.62f,0.865f};
+    for(DwellButton* b:{&endPortals,&endRestart}){ b->radius=0.055f; b->dwellSeconds=1.0f; }
+    bool endPortalsHover=false, endRestartHover=false;
+    std::chrono::steady_clock::time_point invalidAt{};
+    auto onEvent=[&](GameEvent e){
+        switch(e){
+            case GameEvent::ButtonHover: audio.play(Cue::UiHover); break;
+            case GameEvent::ButtonConfirm: audio.play(Cue::UiConfirm); break;
+            case GameEvent::RichServe: audio.play(Cue::RichServe); break;
+            case GameEvent::RichCoin: audio.play(Cue::RichCoin); break;
+            case GameEvent::RichCash: audio.play(Cue::RichCash); break;
+            case GameEvent::RichWrong: audio.play(Cue::RichWrong); break;
+            case GameEvent::RichHalfway: audio.play(Cue::RichHalfway); break;
+            case GameEvent::RichVictory:
+                audio.play(Cue::RichVictory);
+                if(!progress.rich) std::cout<<"[progress] RICH RICH completed\n";
+                progress.rich=true; returnWithCompletion=true; saveProgress(progressPath,progress); break;
+            case GameEvent::CutieHeart: audio.play(Cue::CutieHeart); break;
+            case GameEvent::CutieGolden: audio.play(Cue::CutieGolden); break;
+            case GameEvent::CutieWrong: audio.play(Cue::CutieWrong); break;
+            case GameEvent::CutieMilestone: audio.play(Cue::CutieMilestone); break;
+            case GameEvent::CutieVictory:
+                audio.play(Cue::CutieVictory);
+                if(!progress.cutie) std::cout<<"[progress] CUTIE PATPOTI completed\n";
+                progress.cutie=true; returnWithCompletion=true; saveProgress(progressPath,progress); break;
+            case GameEvent::TreatPickup: audio.play(Cue::TreatPickup); break;
+            case GameEvent::TreatPlace: audio.play(Cue::TreatPlace); break;
+            case GameEvent::TreatWrong: audio.play(Cue::TreatWrong); break;
+            case GameEvent::TreatStamp: audio.play(Cue::TreatStamp); break;
+            case GameEvent::TreatVictory:
+                audio.play(Cue::TreatVictory);
+                std::cout<<"[progress] THE FINAL TREAT completed: the ending follows\n";
+                progress.treat=true; saveProgress(progressPath,progress); finaleTimer=FINALE_DELAY_SECONDS; break;
+            case GameEvent::PortalsEmerge: audio.play(Cue::PortalsEmerge); break;
+            case GameEvent::PortalHover: audio.play(Cue::PortalHover); break;
+            case GameEvent::PortalLockedTouch: audio.play(Cue::PortalLocked); std::cout<<"[portals] THE FINAL TREAT is locked\n"; break;
+            case GameEvent::PortalComingSoonTouch: audio.play(Cue::PortalComingSoon); std::cout<<"[portals] coming soon\n"; break;
+            case GameEvent::PortalSelected: audio.play(Cue::PortalSelect); break;
+            case GameEvent::PortalUnlocked:
+                audio.play(Cue::PortalUnlock); audio.narrate(Cue::NarratorTreatUnlocked);
+                std::cout<<"[progress] THE FINAL TREAT is unlocked\n"; break;
+        }
+    };
+
     auto keyEdge=[&](int key){
         const bool d=glfwGetKey(window,key)==GLFW_PRESS;
         const bool e=d&&!keyPrev[key]; keyPrev[key]=d; return e;
@@ -2346,15 +2516,27 @@ int main(){
         }
         if(next==Stage::Summon){
             lampPos=glm::vec3(0.0f); lampScale=0.92f; lampHide=1.0f; lampGlow=0.0f; emitCarry=0.0f;
-            audio.play(SoundCue::Narration1);
+            audio.play(Cue::SmokeAppear); audio.narrate(Cue::NarratorSummon); materializePlayed=false;
         }
-        if(next==Stage::WaitTouch){ touchCharge=0.0f; lampHide=0.0f; lampGlow=0.0f; }
-        if(next==Stage::Awaken){ awakenPulseDone=false; }
+        if(next==Stage::WaitTouch){ touchCharge=0.0f; lampHide=0.0f; lampGlow=0.0f; wasTouching=false; }
+        if(next==Stage::Awaken){ awakenPulseDone=false; shakePlayed=false; }
+        if(next==Stage::Portals) applyProgress();
         if(next==Stage::Portals&&previous!=Stage::GoHome) portals.begin(lampUv,aspect,false);
-        if(next==Stage::RichRich){ particles.clear(); rich.reset(aspect); audio.play(SoundCue::WishRich); }
-        if(next==Stage::FinalTreat){ particles.clear(); treat.reset(aspect); }
+        if(next==Stage::Cinematic){
+            cinematicSeconds=cinematicLength(audio,enteringPortal); cinematicVoiced=false; audio.play(Cue::TransitionWhoosh);
+        }
+        if(next==Stage::EnterGame) audio.play(Cue::PortalEnter);
+        if(next==Stage::RichRich){ particles.clear(); rich.reset(aspect); }
+        if(next==Stage::CutiePatpoti){ particles.clear(); cutie.reset(aspect); }
+        if(next==Stage::FinalTreat){ particles.clear(); treat.reset(aspect); finaleTimer=-1.0f; }
+        if(next==Stage::Ending){
+            particles.clear(); finaleTimer=-1.0f; endingClock=0.0f; endingVoiced=endingStamped=false;
+            endPortals.reset(); endRestart.reset(); endPortalsHover=endRestartHover=false;
+            audio.play(Cue::FinalCinematic);
+        }
     };
-    // Development shortcuts: TWGW_START=awaken|portals|rich|treat jumps ahead;
+    // Development shortcuts: TWGW_START=awaken|portals|unlock|rich|cutie|treat|ending jumps ahead
+    // (unlock = portals with both first wishes done, to see the unlock);
     // TWGW_SCREENSHOT=file.png saves one frame after TWGW_SCREENSHOT_AFTER
     // seconds (default 3) and quits; TWGW_SHOTS="t1,t2,..." with
     // TWGW_SHOT_PREFIX saves several frames; TWGW_QUIT_AFTER=seconds quits.
@@ -2363,10 +2545,14 @@ int main(){
         const std::string v=start;
         const auto t0=std::chrono::steady_clock::now();
         if(v=="awaken"){ lampHide=0.0f; enterStage(Stage::Awaken,t0,startAspect); }
-        else if(v=="portals"){ lampHide=0.0f; lampPos.y=FALLBACK_PORTAL_LAMP_Y; lampScale=FALLBACK_PORTAL_LAMP_SCALE;
+        if(v=="unlock"){ progress.rich=progress.cutie=true; progress.unlockShown=false; }
+        if(v=="portals"||v=="unlock"){ lampHide=0.0f; lampPos.y=FALLBACK_PORTAL_LAMP_Y; lampScale=FALLBACK_PORTAL_LAMP_SCALE;
                                lampUv=glm::vec2(0.5f,0.8f); enterStage(Stage::Portals,t0,startAspect); }
         else if(v=="rich") enterStage(Stage::RichRich,t0,startAspect);
+        else if(v=="cutie") enterStage(Stage::CutiePatpoti,t0,startAspect);
         else if(v=="treat") enterStage(Stage::FinalTreat,t0,startAspect);
+        else if(v=="ending"){ progress.rich=progress.cutie=progress.treat=progress.unlockShown=true; applyProgress();
+                              enterStage(Stage::Ending,t0,startAspect); }
     }else enterStage(Stage::WaitSnap,std::chrono::steady_clock::now(),startAspect);
     const char* screenshotPath=std::getenv("TWGW_SCREENSHOT");
     const char* shotDelay=std::getenv("TWGW_SCREENSHOT_AFTER");
@@ -2395,6 +2581,17 @@ int main(){
         const float aspect=float(fbW)/float(std::max(fbH,1));
         const float stageTime=secondsSince(stageStart);
         if(keyEdge(GLFW_KEY_M)) anchoringEnabled=!anchoringEnabled;
+        // Volume: F5/F6 music, F7/F8 sound effects, F9 mute. F10 resets progress, U marks both wishes done.
+        if(keyEdge(GLFW_KEY_F5)) audio.setVolume(Bus::Music,audio.volume(Bus::Music)-0.1f);
+        if(keyEdge(GLFW_KEY_F6)) audio.setVolume(Bus::Music,audio.volume(Bus::Music)+0.1f);
+        if(keyEdge(GLFW_KEY_F7)){ audio.setVolume(Bus::Sfx,audio.volume(Bus::Sfx)-0.1f); audio.setVolume(Bus::Voice,audio.volume(Bus::Sfx)); }
+        if(keyEdge(GLFW_KEY_F8)){ audio.setVolume(Bus::Sfx,audio.volume(Bus::Sfx)+0.1f); audio.setVolume(Bus::Voice,audio.volume(Bus::Sfx)); }
+        if(keyEdge(GLFW_KEY_F9)) audio.toggleMute();
+        if(keyEdge(GLFW_KEY_F10)){ progress=Progress{}; saveProgress(progressPath,progress); applyProgress(); std::cout<<"[progress] reset\n"; }
+        if(keyEdge(GLFW_KEY_U)&&!progress.unlockShown){
+            progress.rich=progress.cutie=true; saveProgress(progressPath,progress); applyProgress();
+            std::cout<<"[progress] test: both wishes marked as completed\n";
+        }
         if(keyEdge(GLFW_KEY_O)) showHandMaskDebug=!showHandMaskDebug;
         const bool shiftHeld=glfwGetKey(window,GLFW_KEY_LEFT_SHIFT)==GLFW_PRESS||
                              glfwGetKey(window,GLFW_KEY_RIGHT_SHIFT)==GLFW_PRESS;
@@ -2426,7 +2623,7 @@ int main(){
         Hand h[2]; { std::lock_guard<std::mutex> lock(handMutex); h[0]=hands[0]; h[1]=hands[1]; }
         const int64_t handSeen=lastHandDataMs.load();
         if(handSeen==0 || networkNowMs()-handSeen>250){ h[0]=Hand{}; h[1]=Hand{}; }
-        if(bot.enabled) bot.update(dt,stage,aspect,lampUv,portals,rich,treat,h);
+        if(bot.enabled) bot.update(dt,stage,aspect,lampUv,portals,rich,cutie,treat,endPortals,h);
         const Hand rawHands[2]={h[0],h[1]};   // unfiltered, for the fast snap gesture
         for(int i=0;i<2;++i) if(h[i].present){
             const float missingFor=handCursors[i].initialized
@@ -2640,13 +2837,20 @@ int main(){
         const bool gameIntroOver=stageTime>=SCENE_INTRO_SECONDS;
         const bool listeningForSnap=stage==Stage::WaitSnap||
             (stage==Stage::RichRich&&gameIntroOver&&rich.listensForSnap())||
+            (stage==Stage::CutiePatpoti&&gameIntroOver&&cutie.listensForSnap())||
             (stage==Stage::FinalTreat&&gameIntroOver&&treat.listensForSnap());
-        snapListener.armed=listeningForSnap;
+        // The microphone only listens on the opening screen, where no music
+        // plays (music and effects would trigger it); in the games the camera
+        // snap gesture still works.
+        snapListener.armed=stage==Stage::WaitSnap;
         bool snapped=false;
         if(listeningForSnap){
             snapped=keyEdge(GLFW_KEY_SPACE);   // keyboard stand-in for testing
             const uint32_t micSnaps=snapListener.snapCount.load();
-            if(micSnaps!=seenSnapCount){ seenSnapCount=micSnaps; snapped=true; std::cout<<"Snap heard\n"; }
+            if(micSnaps!=seenSnapCount){
+                seenSnapCount=micSnaps;
+                if(stage==Stage::WaitSnap){ snapped=true; std::cout<<"Snap heard\n"; }
+            }
             for(int i=0;i<2;++i){
                 const Hand& rawHand=rawHands[i];
                 if(rawHand.present&&rawHand.confidence>=0.55f){
@@ -2664,11 +2868,12 @@ int main(){
 
         // ---- Story --------------------------------------------------------
         const float time=appTime;
-        if(stage==Stage::WaitSnap&&snapped) enterStage(Stage::Summon,now,aspect);
+        if(stage==Stage::WaitSnap&&snapped){ audio.play(Cue::Snap); enterStage(Stage::Summon,now,aspect); }
 
         if(stage==Stage::Summon){
             const float t=secondsSince(stageStart);
             const float reveal=smooth01(SUMMON_REVEAL_START,SUMMON_REVEAL_END,t);
+            if(!materializePlayed&&t>=SUMMON_REVEAL_START){ materializePlayed=true; audio.play(Cue::LampMaterialize); }
             lampHide=1.0f-reveal;
             lampScale=0.92f+0.08f*reveal;
             lampGlow=0.0f;   // the lamp stays dark until it is touched
@@ -2749,6 +2954,8 @@ int main(){
                     if(glm::dot(d,d)<1.0f||onMarker){ lampTouched=true; break; }
                 }
             }
+            if(lampTouched&&!wasTouching) audio.play(Cue::LampTouch);
+            wasTouching=lampTouched;
             if(keyEdge(GLFW_KEY_ENTER)) touchCharge=1.0f;   // keyboard stand-in for testing
             touchCharge=lampTouched?std::min(1.0f,touchCharge+dt/TOUCH_CHARGE_SECONDS)
                                    :std::max(0.0f,touchCharge-dt/(TOUCH_CHARGE_SECONDS*1.5f));
@@ -2773,6 +2980,7 @@ int main(){
             lampHide=0.0f;
             // Glow builds, peaks with the golden pulse, then settles.
             const float build=smooth01(0.15f,1.6f,t);
+            if(!shakePlayed&&t>=0.4f){ shakePlayed=true; audio.play(Cue::LampShake); }
             const float pulse=std::exp(-std::pow((t-AWAKEN_PULSE_AT)*4.0f,2.0f));
             lampGlow=build*(0.85f-0.45f*smooth01(AWAKEN_PULSE_AT+0.2f,AWAKEN_SECONDS,t))+1.3f*pulse;
             // Awakening tremble: grows, quickens, then calms right after the pulse.
@@ -2782,7 +2990,7 @@ int main(){
             wobbleX=env*0.025f*std::sin(t*f*0.71f+0.4f);
             lampHop=env*0.012f*std::abs(std::sin(t*f*0.5f));
             if(!awakenPulseDone&&t>=AWAKEN_PULSE_AT){
-                awakenPulseDone=true; pulseAt=now;
+                awakenPulseDone=true; pulseAt=now; audio.play(Cue::LampAwaken);
                 for(int k=0;k<110;++k){
                     Particle* p=particles.emit(); if(!p) break;
                     const float a=particles.random01()*6.2831853f, sp=0.2f+particles.random01()*0.7f;
@@ -2811,7 +3019,7 @@ int main(){
             }
             if(t>=AWAKEN_SECONDS) enterStage(Stage::Portals,now,aspect);
         }
-        if(stage==Stage::Portals||stage==Stage::EnterGame||stage==Stage::GoHome){
+        if(stage==Stage::Portals||stage==Stage::Cinematic||stage==Stage::EnterGame||stage==Stage::GoHome){
             lampHide=0.0f;
             lampGlow=0.32f+0.10f*std::sin(time*2.0f);
             if(!markerAnchored){ lampPos.y=FALLBACK_PORTAL_LAMP_Y; lampScale=FALLBACK_PORTAL_LAMP_SCALE; }
@@ -2819,52 +3027,165 @@ int main(){
         }
         if(stage==Stage::Portals){
             int picked=portals.update(dt,handStates.data(),2,aspect,time,particles);
-            for(int k=0;k<3;++k) if(keyEdge(GLFW_KEY_1+k)&&portals.ready()){ portals.forceSelect(k); if(portals.selected()==k) picked=k; }
+            for(int k=0;k<PortalManager::COUNT;++k)
+                if(keyEdge(GLFW_KEY_1+k)&&portals.ready()){ portals.forceSelect(k); if(portals.selected()==k) picked=k; }
+            // Both first wishes done: THE FINAL TREAT breaks its seal, once.
+            if(progress.rich&&progress.cutie&&!progress.unlockShown&&portals.ready()&&stageTime>0.5f&&portals.selected()<0){
+                portals.startUnlock(PortalId::FinalTreat);
+                progress.unlockShown=true; saveProgress(progressPath,progress);
+                std::cout<<"[progress] both wishes completed: unlocking THE FINAL TREAT\n";
+            }
+            if(pendingCompleteSound&&stageTime>0.9f){ pendingCompleteSound=false; audio.play(Cue::GameComplete); }
             if(picked>=0){
                 enteringPortal=picked;
                 std::cout<<"Portal chosen: "<<portals.portal(picked).title<<"\n";
-                enterStage(Stage::EnterGame,now,aspect);
+                enterStage(Stage::Cinematic,now,aspect);
             }
+        }else if(stage==Stage::Cinematic){
+            portals.update(dt,handStates.data(),0,aspect,time,particles);   // others fade out; no hands
+            if(!cinematicVoiced&&stageTime>=CINEMATIC_NARRATOR_AT){
+                cinematicVoiced=true; audio.narrate(wishStory(enteringPortal).narrator);
+            }
+            if(stageTime>=cinematicSeconds) enterStage(Stage::EnterGame,now,aspect);
         }else if(stage==Stage::EnterGame){
-            portals.update(dt,handStates.data(),2,aspect,time,particles);
+            portals.update(dt,handStates.data(),0,aspect,time,particles);
             if(secondsSince(stageStart)>=PortalManager::ZOOM_SECONDS)
-                enterStage(enteringPortal==0?Stage::RichRich:Stage::FinalTreat,now,aspect);
+                enterStage(enteringPortal==0?Stage::RichRich:enteringPortal==1?Stage::CutiePatpoti:Stage::FinalTreat,now,aspect);
         }
 
-        const bool inGame=stage==Stage::RichRich||stage==Stage::FinalTreat;
+        const bool inGame=stage==Stage::RichRich||stage==Stage::CutiePatpoti||stage==Stage::FinalTreat;
         if(stage==Stage::RichRich){
             rich.update(dt,handStates.data(),2,aspect,time,particles);
             if(snapped||keyEdge(GLFW_KEY_ENTER)) rich.onSnap();
+        }else if(stage==Stage::CutiePatpoti){
+            cutie.update(dt,handStates.data(),2,aspect,time,particles);
+            if(snapped||keyEdge(GLFW_KEY_ENTER)) cutie.onSnap();
         }else if(stage==Stage::FinalTreat){
             treat.update(dt,handStates.data(),2,aspect,time,particles);
             if(snapped||keyEdge(GLFW_KEY_ENTER)) treat.onSnap();
+        }
+        // Everything the portals and games reported this frame -> sounds and progress.
+        for(EventQueue* q:{&portals.events(),&rich.events(),&cutie.events(),&treat.events()}){
+            for(GameEvent e:*q) onEvent(e);
+            q->clear();
+        }
+        if(finaleTimer>=0.0f){
+            finaleTimer-=dt;
+            if(finaleTimer<0.0f&&stage==Stage::FinalTreat) enterStage(Stage::Ending,now,aspect);
+        }
+        // ---- The ending -------------------------------------------------------
+        if(stage==Stage::Ending){
+            endingClock=stageTime;
+            if(!endingVoiced&&stageTime>=0.8f){ endingVoiced=true; audio.narrate(Cue::NarratorEnding); }
+            if(!endingStamped&&stageTime>=ENDING_STAMP_AT){
+                endingStamped=true; audio.play(Cue::CertificateStamp);
+                const glm::vec2 at(0.5f+150.0f*float(fbH)/720.0f/float(std::max(fbW,1)),0.43f+78.0f/720.0f);   // the stamp
+                for(int k=0;k<60;++k){
+                    Particle* p=particles.emit(); if(!p) break;
+                    const float a=particles.random01()*6.2831853f, sp=0.15f+particles.random01()*0.5f;
+                    p->pos=at; p->vel={std::cos(a)*sp/aspect,std::sin(a)*sp}; p->drag=2.5f;
+                    p->life=0.5f+particles.random01()*0.5f; p->size=0.008f+particles.random01()*0.014f;
+                    p->kind=k%2?ParticleKind::Spark:ParticleKind::Glow; p->color={1.0f,0.75f,0.35f,1.0f}; p->fadeIn=0.02f;
+                }
+            }
+            sparkCarry+=dt*(stageTime<7.0f?30.0f:10.0f);
+            while(sparkCarry>=1.0f){   // gold confetti and a few hearts drifting down
+                sparkCarry-=1.0f;
+                Particle* p=particles.emit(); if(!p) break;
+                p->pos={particles.random01(),-0.03f};
+                p->vel={(particles.random01()-0.5f)*0.08f,0.10f+particles.random01()*0.12f};
+                p->turbulence=0.06f; p->life=4.0f+particles.random01()*2.0f;
+                p->size=0.006f+particles.random01()*0.010f; p->spin=(particles.random01()-0.5f)*3.0f;
+                const float r=particles.random01();
+                p->kind=r<0.15f?ParticleKind::Heart:r<0.6f?ParticleKind::Spark:ParticleKind::Mote;
+                if(p->kind==ParticleKind::Heart) p->size*=1.8f;
+                p->color=r<0.15f?glm::vec4(1.0f,0.45f,0.65f,0.9f):glm::vec4(1.0f,0.80f+0.15f*particles.random01(),0.40f,0.9f);
+                p->fadeIn=0.05f;
+            }
+            const bool enabled=stageTime>=ENDING_BUTTONS_AT;
+            const bool toPortals=endPortals.update(dt,handStates.data(),2,aspect,enabled)||(enabled&&keyEdge(GLFW_KEY_H));
+            const bool restart=endRestart.update(dt,handStates.data(),2,aspect,enabled)||(enabled&&keyEdge(GLFW_KEY_R));
+            if(enabled&&endPortals.hovered&&!endPortalsHover) audio.play(Cue::UiHover);
+            if(enabled&&endRestart.hovered&&!endRestartHover) audio.play(Cue::UiHover);
+            endPortalsHover=endPortals.hovered; endRestartHover=endRestart.hovered;
+            if(toPortals||restart){
+                audio.play(Cue::UiConfirm); audio.play(Cue::GameExit);
+                if(restart){
+                    progress=Progress{}; saveProgress(progressPath,progress); applyProgress();
+                    std::cout<<"[ending] restart: the story begins again\n";
+                }else std::cout<<"[ending] back to the portals\n";
+                homeFrom=Stage::Ending; restartAfterHome=restart;
+                enterStage(Stage::GoHome,now,aspect);
+            }
         }
         // ---- Swipe up: back to the portals from either game ----------------
         float swipeProgress=0.0f;
         if(inGame){
             bool swiped=keyEdge(GLFW_KEY_H);
+            // While the final treat's victory plays, the ending is about to start.
+            const bool finaleComing=stage==Stage::FinalTreat&&treat.phase()==FinalTreatGame::Phase::Complete;
             for(int i=0;i<2;++i){
                 const HandState& hs=handStates[i];
-                const bool busy=stage==Stage::RichRich?rich.blocksSwipe(i):treat.blocksSwipe(i);
-                const bool eligible=hs.present&&!hs.pinching&&!busy&&gameIntroOver;
+                const bool busy=stage==Stage::RichRich?rich.blocksSwipe(i):
+                                stage==Stage::CutiePatpoti?cutie.blocksSwipe(i):treat.blocksSwipe(i);
+                const bool eligible=hs.present&&!hs.pinching&&gameIntroOver;
                 if(swipes[i].update(std::chrono::duration<double>(now-appStart).count(),hs.present,hs.palm,eligible,aspect,swipeParams)){
-                    swiped=true; std::cout<<"[gesture] swipe up (hand "<<i+1<<")\n";
+                    if(busy||finaleComing){
+                        if(!finaleComing){ audio.play(Cue::UiInvalid); invalidAt=now; }
+                        std::cout<<"[gesture] swipe up ignored (hand "<<i+1<<(busy?" is holding money":" - the ending is coming")<<")\n";
+                    }else{ swiped=true; std::cout<<"[gesture] swipe up (hand "<<i+1<<")\n"; }
                 }
-                swipeProgress=std::max(swipeProgress,swipes[i].progress());
+                if(!busy) swipeProgress=std::max(swipeProgress,swipes[i].progress());
             }
-            if(swiped){ homeFrom=stage; enterStage(Stage::GoHome,now,aspect); }
+            if(finaleComing) swiped=false;
+            if(swiped){
+                audio.play(Cue::SwipeHome); audio.play(Cue::GameExit);
+                homeFrom=stage; restartAfterHome=false; enterStage(Stage::GoHome,now,aspect);
+            }
         }
         if(stage==Stage::GoHome&&secondsSince(stageStart)>=GO_HOME_COVER_SECONDS){
             particles.clear();
-            portals.begin(lampUv,aspect,true);
             homeRevealStart=now;
-            enterStage(Stage::Portals,now,aspect);
+            if(restartAfterHome){
+                restartAfterHome=false;
+                enterStage(Stage::WaitSnap,now,aspect);
+            }else{
+                portals.begin(lampUv,aspect,true);
+                audio.play(Cue::ReturnPortals);
+                if(returnWithCompletion){ returnWithCompletion=false; pendingCompleteSound=true; }
+                enterStage(Stage::Portals,now,aspect);
+            }
+        }
+        // ---- Music: one track per scene; asking again never restarts it -----
+        {
+            const Stage musicStage=stage==Stage::GoHome?(restartAfterHome?Stage::WaitSnap:Stage::Portals):stage;
+            Cue want=Cue::None;
+            switch(musicStage){
+                case Stage::Awaken: case Stage::Portals: case Stage::Cinematic: want=Cue::MusicPortalWorld; break;
+                case Stage::EnterGame: want=wishStory(enteringPortal).music; break;
+                case Stage::RichRich: want=Cue::MusicRich; break;
+                case Stage::CutiePatpoti: want=Cue::MusicCutie; break;
+                case Stage::FinalTreat: want=Cue::MusicFinalTreat; break;
+                case Stage::Ending: want=Cue::MusicEnding; break;
+                default: want=Cue::None; break;
+            }
+            // The ending song is protected: later requests wait until it ends.
+            if(want==Cue::MusicEnding) audio.setMusic(want,2.5f,true);
+            else audio.setMusic(want,musicStage==Stage::EnterGame?1.0f:1.6f);
+            const float dim=stage==Stage::Cinematic?0.45f:1.0f;
+            if(dim!=dimSent){ dimSent=dim; audio.setMusicDim(dim,0.6f); }
+            const bool wantAmbience=stage==Stage::CutiePatpoti||(stage==Stage::GoHome&&homeFrom==Stage::CutiePatpoti);
+            if(wantAmbience!=ambienceOn){
+                ambienceOn=wantAmbience;
+                if(ambienceOn) audio.startLoop(Cue::CutieAmbience,2.0f); else audio.stopLoop(Cue::CutieAmbience,0.8f);
+            }
+            audio.update(dt);
         }
         particles.update(dt,aspect,time);
 
         // ---- Lamp shadow pass ----------------------------------------------
         const bool lampVisible=stage==Stage::Summon||stage==Stage::WaitTouch||stage==Stage::Awaken||stage==Stage::Portals||
-                               stage==Stage::EnterGame;
+                               stage==Stage::Cinematic||stage==Stage::EnterGame;
         glm::mat4 model(1.0f), lightVP(1.0f);
         glm::vec3 lampCenter(0.0f); float lampRadius=0.5f, shadowWorldTexel=0.002f;
         if(lampVisible){
@@ -3081,6 +3402,22 @@ int main(){
             particles.render(0,aspect,time); particles.render(1,aspect,time);
             ui.begin(fbW,fbH,time);
             if(stage==Stage::RichRich) drawSwipeHint(ui,swipeProgress,time,std::clamp((stageTime-SCENE_INTRO_SECONDS)/0.5f,0.0f,1.0f));
+        }else if(sceneStage==Stage::CutiePatpoti){
+            drawCamera();
+            ui.begin(fbW,fbH,time);
+            cutie.renderBackdrop(ui,aspect,time);
+            cutie.renderBack(ui,aspect,time);
+            drawHands(glm::vec3(1.0f,0.55f,0.75f),0.35f);
+            ui.begin(fbW,fbH,time);
+            cutie.renderFront(ui,handStates.data(),2,aspect,time);
+            particles.render(0,aspect,time); particles.render(1,aspect,time);
+            ui.begin(fbW,fbH,time);
+            if(stage==Stage::CutiePatpoti) drawSwipeHint(ui,swipeProgress,time,std::clamp((stageTime-SCENE_INTRO_SECONDS)/0.5f,0.0f,1.0f));
+        }else if(sceneStage==Stage::Ending){
+            drawCamera();
+            ui.begin(fbW,fbH,time);
+            drawEnding(ui,endingClock,time,endPortals,endRestart);
+            particles.render(0,aspect,time); particles.render(1,aspect,time);
         }else if(sceneStage==Stage::FinalTreat){
             drawCamera();
             ui.begin(fbW,fbH,time);
@@ -3112,6 +3449,15 @@ int main(){
                 }
             }
             if(stage==Stage::Portals) portals.render(ui,aspect,time);
+            if(stage==Stage::Cinematic||stage==Stage::EnterGame){
+                // Pause: the world dims, the chosen portal moves to the centre, captions.
+                const float k=stage==Stage::Cinematic?smooth01(0.0f,0.6f,stageTime):1.0f;
+                ui.veil(glm::vec4(0.02f,0.01f,0.04f,0.62f)*k,glm::vec4(0.01f,0.0f,0.02f,0.70f)*k);
+            }
+            if(stage==Stage::Cinematic){
+                portals.renderFocus(ui,time,stageTime,smooth01(0.15f,1.2f,stageTime));
+                drawCinematic(ui,stageTime,cinematicSeconds,portals.portal(enteringPortal),enteringPortal,time);
+            }
             if(stage==Stage::EnterGame) portals.renderZoom(ui,aspect,time,secondsSince(stageStart));
             if(stage==Stage::Portals)   // hand cursors
                 for(int i=0;i<2;++i){
@@ -3151,14 +3497,17 @@ int main(){
         }
         // Transitions on top of everything.
         ui.begin(fbW,fbH,time);
-        if(stage==Stage::RichRich||stage==Stage::FinalTreat){
-            const bool richScene=stage==Stage::RichRich;
-            const PortalId id=richScene?PortalId::RichRich:PortalId::FinalTreat;
+        if(inGame){
+            const PortalId id=stage==Stage::RichRich?PortalId::RichRich:
+                              stage==Stage::CutiePatpoti?PortalId::CutiePatpoti:PortalId::FinalTreat;
+            if(secondsSince(invalidAt)<1.6f)
+                drawPromptPill(ui,"Let go of the money first, then swipe up",time,std::clamp((1.6f-secondsSince(invalidAt))/0.3f,0.0f,1.0f));
             drawSceneIntro(stageTime,aspect,portals.portal(int(id)).rim);
         }
         if(stage==Stage::GoHome){
             const float t=std::clamp(secondsSince(stageStart)/GO_HOME_COVER_SECONDS,0.0f,1.0f);
-            drawTransitionVeil(0.0f,1.1f*(1.0f-(1.0f-t)*(1.0f-t)),time,aspect,glm::vec3(0.55f,0.7f,1.0f));
+            drawTransitionVeil(0.0f,1.1f*(1.0f-(1.0f-t)*(1.0f-t)),time,aspect,
+                               homeFrom==Stage::Ending?glm::vec3(1.0f,0.8f,0.45f):glm::vec3(0.55f,0.7f,1.0f));
         }else if(homeRevealStart.time_since_epoch().count()!=0&&secondsSince(homeRevealStart)<GO_HOME_REVEAL_SECONDS){
             const float t=secondsSince(homeRevealStart)/GO_HOME_REVEAL_SECONDS;
             drawTransitionVeil(1.1f*t*t,1.1f,time,aspect,glm::vec3(0.55f,0.7f,1.0f));
@@ -3191,7 +3540,8 @@ int main(){
             std::string title="The Wish Gone Wrong | "+std::string(stageName(stage));
             if(stage==Stage::WaitSnap) title+=" (SPACE = test snap)";
             if(stage==Stage::WaitTouch) title+=" (ENTER = test touch)";
-            if(stage==Stage::Portals) title+=" (1/2 = enter, 3 = locked)";
+            if(stage==Stage::Portals) title+=" (1-8 = touch a portal, U = test unlock, F10 = reset progress)";
+            if(stage==Stage::Ending) title+=" (H = portals, R = restart)";
             if(inGame) title+=" (ENTER = start/again, H = home)";
             title+=" | ";
             if(!anchoringEnabled) title+="anchor OFF";
@@ -3208,6 +3558,7 @@ int main(){
                 title+=" | MIC "+(snapListener.available?std::to_string(snapListener.level.load()).substr(0,5):std::string("OFF"));
                 title+=" | depth "+std::to_string(occlusionDepth0).substr(0,4)+"/"+std::to_string(occlusionDepth1).substr(0,4)+"m";
             }else title+=" | D: hand debug";
+            title+=" | F5-F9 volume";
             glfwSetWindowTitle(window,title.c_str());
         }
         auto saveShot=[&](const std::string& path){
@@ -3245,7 +3596,14 @@ int main(){
     if(occlusionThread.joinable()) occlusionThread.join();
     if(discoveryThread.joinable()) discoveryThread.join();
     snapListener.stop();
-    audio.stop();
+    {
+        std::cout<<"[audio] music starts:";
+        for(Cue c:{Cue::MusicPortalWorld,Cue::MusicRich,Cue::MusicCutie,Cue::MusicFinalTreat,Cue::MusicEnding})
+            std::cout<<" "<<cueInfo(c).name<<"="<<audio.musicStarts(c);
+        std::cout<<"\n";
+    }
+    audio.shutdown();
+    cutie.destroyGL();
     treat.destroyGL();
     rich.destroyGL();
     portals.destroyGL();

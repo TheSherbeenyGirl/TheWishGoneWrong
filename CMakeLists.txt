@@ -24,7 +24,7 @@ add_executable(model_viewer
     src/particles.cpp
     src/gestures.cpp
     src/portals.cpp
-    src/rich_game.cpp
+    src/rich_game.cpp src/cutie_game.cpp src/audio.cpp
     src/spell_game.cpp
     src/glad.c
 )
@@ -49,3 +49,10 @@ target_include_directories(gesture_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PRO
 target_link_libraries(gesture_tests PRIVATE glm::glm)
 enable_testing()
 add_test(NAME gesture_tests COMMAND gesture_tests)
+
+# AudioManager tests (no window needed; protection checks need an audio output)
+find_package(Threads REQUIRED)
+add_executable(audio_tests tests/audio_tests.cpp src/audio.cpp)
+target_include_directories(audio_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(audio_tests PRIVATE ALSA::ALSA Threads::Threads)
+add_test(NAME audio_tests COMMAND audio_tests)

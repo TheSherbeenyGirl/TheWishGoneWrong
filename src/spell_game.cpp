@@ -27,7 +27,7 @@ const GlyphDef GLYPHS[FinalTreatGame::GLYPH_COUNT] = {
     {"SOWILO", 3, {{0.4f, 0.9f, -0.4f, 0.3f}, {-0.4f, 0.3f, 0.4f, -0.3f}, {0.4f, -0.3f, -0.4f, -0.9f}}, {1.0f, 0.90f, 0.55f}},
     {"TIWAZ", 3, {{0, -1, 0, 1}, {0, 1, -0.55f, 0.45f}, {0, 1, 0.55f, 0.45f}}, {0.78f, 0.70f, 1.0f}},
 };
-const char* SPELL_NAMES[FinalTreatGame::ROUNDS] = {"Spark of the Lamp", "Whisper of Midnight", "The Final Treat"};
+const char* SPELL_NAMES[FinalTreatGame::ROUNDS] = {"Mared's name", "The signatures", "The official seal"};
 const int SPELL_LENGTH[FinalTreatGame::ROUNDS] = {3, 4, 5};
 const int DECOYS[FinalTreatGame::ROUNDS] = {3, 3, 2};
 constexpr float SLOT_RADIUS = 0.058f;
@@ -245,6 +245,7 @@ void FinalTreatGame::startPlaying() {
     phaseTime_ = 0.0f;
     round_ = 0;
     button_.reset();
+    events_.push(GameEvent::ButtonConfirm);
     startRound(aspect_);
 }
 
@@ -297,7 +298,10 @@ void FinalTreatGame::update(float dt, const HandState* hands, size_t handCount, 
     phaseTime_ += dt;
     toastTime_ += dt;
     if (phase_ == Phase::Intro || phase_ == Phase::Complete) {
-        if (button_.update(dt, hands, handCount, aspect, phaseTime_ > 0.8f)) startPlaying();
+        const bool buttonOn = !(finale && phase_ == Phase::Complete);
+        if (buttonOn && button_.update(dt, hands, handCount, aspect, phaseTime_ > 0.8f)) startPlaying();
+        if (button_.hovered && !buttonWasHovered_ && phaseTime_ > 0.8f) events_.push(GameEvent::ButtonHover);
+        buttonWasHovered_ = button_.hovered;
         if (phase_ == Phase::Complete && phaseTime_ < 2.0f) {
             for (int k = 0; k < int(dt * 70.0f) + 1; ++k) {
                 Particle* p = ps.emit();
@@ -354,6 +358,7 @@ void FinalTreatGame::update(float dt, const HandState* hands, size_t handCount, 
         if (castTime_ >= 2.6f) {
             ++round_;
             if (round_ >= ROUNDS) {
+                events_.push(GameEvent::TreatVictory);
                 phase_ = Phase::Complete;
                 phaseTime_ = 0.0f;
                 runes_.clear();
@@ -394,6 +399,7 @@ void FinalTreatGame::update(float dt, const HandState* hands, size_t handCount, 
             }
             if (best >= 0) {
                 runes_[best].state = RuneState::Held;
+                events_.push(GameEvent::TreatPickup);
                 runes_[best].holder = h;
                 runes_[best].stateTime = 0.0f;
             }
@@ -464,6 +470,7 @@ void FinalTreatGame::update(float dt, const HandState* hands, size_t handCount, 
                         r.state = RuneState::Placed;
                         s.correct = true;
                         s.flash = 1.0f;
+                        events_.push(GameEvent::TreatPlace);
                         for (int k = 0; k < 36; ++k) {
                             Particle* p = ps.emit();
                             if (!p) break;
@@ -481,7 +488,8 @@ void FinalTreatGame::update(float dt, const HandState* hands, size_t handCount, 
                         r.state = RuneState::Placed;   // sits briefly, shaking, then floats away
                         r.shake = 1.0f;
                         s.wrong = 1.0f;
-                        toast("That rune does not belong there - check the spell above");
+                        toast("That seal does not go there - check the certificate above");
+                        events_.push(GameEvent::TreatWrong);
                     }
                 }
                 break;
@@ -505,6 +513,7 @@ void FinalTreatGame::update(float dt, const HandState* hands, size_t handCount, 
     for (const Slot& s : slots_) allCorrect = allCorrect && s.correct;
     if (allCorrect) {
         phase_ = Phase::Casting;
+        events_.push(GameEvent::TreatStamp);
         castTime_ = 0.0f;
         for (Rune& r : runes_)
             if (r.state != RuneState::Placed) { r.state = RuneState::Floating; r.holder = -1; }
@@ -668,7 +677,7 @@ void FinalTreatGame::renderFront(Ui& ui, const HandState* hands, size_t handCoun
         ps.glow = glm::vec4(0.7f, 0.4f, 1.0f, 0.3f);
         ui.panel(c, glm::vec2(halfW, 52.0f * s), 20.0f * s, ps);
         char buf[96];
-        std::snprintf(buf, sizeof(buf), "Spell %d of %d  \xE2\x80\xA2  %s", round_ + 1, ROUNDS, SPELL_NAMES[round_]);
+        std::snprintf(buf, sizeof(buf), "Certificate part %d of %d  \xE2\x80\xA2  %s", round_ + 1, ROUNDS, SPELL_NAMES[round_]);
         TextStyle head;
         head.color = glm::vec4(1.0f, 0.9f, 1.0f, 1.0f);
         head.glow = glm::vec4(0.8f, 0.45f, 1.0f, 0.5f);
@@ -695,11 +704,11 @@ void FinalTreatGame::renderFront(Ui& ui, const HandState* hands, size_t handCoun
         big.glowWidth = 10.0f * s;
         big.shadow.a *= a;
         const float pop = 1.0f + 0.3f * std::exp(-std::max(t - 1.2f, 0.0f) * 6.0f);
-        ui.text(Font::Title, round_ + 1 < ROUNDS ? "Spell Complete!" : "The Final Treat!", W * glm::vec2(0.5f, 0.42f),
+        ui.text(Font::Title, round_ + 1 < ROUNDS ? "Part Complete!" : "Certificate Complete!", W * glm::vec2(0.5f, 0.42f),
                 44.0f * s * pop, Align::Center, big);
         TextStyle sub;
         sub.color = glm::vec4(1.0f, 1.0f, 1.0f, 0.85f * a);
-        ui.text(Font::Body, round_ + 1 < ROUNDS ? "The next spell is longer..." : "Every spell is cast",
+        ui.text(Font::Body, round_ + 1 < ROUNDS ? "Next part of the certificate..." : "Mared did it, with a little help",
                 W * glm::vec2(0.5f, 0.42f) + glm::vec2(0.0f, 40.0f * s), 18.0f * s, Align::Center, sub);
     }
     if (toastTime_ < 2.4f) {
@@ -740,7 +749,7 @@ void FinalTreatGame::renderFront(Ui& ui, const HandState* hands, size_t handCoun
         TextStyle dim = body;
         dim.color.a = 0.7f * a;
         if (intro) {
-            ui.text(Font::Title, "The Final Treat", c + glm::vec2(0.0f, -205.0f * s), 38.0f * s, Align::Center, title);
+            ui.text(Font::Title, "THE FINAL TREAT", c + glm::vec2(0.0f, -205.0f * s), 38.0f * s, Align::Center, title);
             for (int k = 0; k < 3; ++k) {
                 const int g = (k * 4 + 1) % GLYPH_COUNT;
                 drawRune(ui, c + glm::vec2(float(k - 1) * 62.0f * s, -148.0f * s), 21.0f * s, g, GLYPHS[g].color,
@@ -748,10 +757,10 @@ void FinalTreatGame::renderFront(Ui& ui, const HandState* hands, size_t handCoun
             }
             const float x = c.x - 255.0f * s;
             float y = c.y - 92.0f * s;
-            const char* lines[] = {"Read the spell shown at the top",
-                                   "Pinch a rune to pick it up",
+            const char* lines[] = {"Help Beheeg finish Mared's certificate",
+                                   "Pinch a magic seal to pick it up",
                                    "Carry it to its numbered circle and let go",
-                                   "Three spells, each one longer"};
+                                   "Three parts: name, signatures, seal"};
             const Icon icons[] = {Icon::Star, Icon::Hand, Icon::Check, Icon::Star};
             for (int k = 0; k < 4; ++k) {
                 ui.icon(icons[k], glm::vec2(x + 20.0f * s, y), 15.0f * s, glm::vec4(0.9f, 0.7f, 1.0f, a), 6.0f * s);
@@ -759,14 +768,15 @@ void FinalTreatGame::renderFront(Ui& ui, const HandState* hands, size_t handCoun
                 y += 44.0f * s;
             }
         } else {
-            ui.text(Font::Title, "The Final Treat is Cast!", c + glm::vec2(0.0f, -190.0f * s), 36.0f * s, Align::Center, title);
+            ui.text(Font::Title, "The Certificate is Ready!", c + glm::vec2(0.0f, -190.0f * s), 36.0f * s, Align::Center, title);
             for (int k = 0; k < 5; ++k)
                 drawRune(ui, c + glm::vec2(float(k - 2) * 64.0f * s, -110.0f * s), 24.0f * s, (k * 3) % GLYPH_COUNT,
                          GLYPHS[(k * 3) % GLYPH_COUNT].color, 1.0f, 1.0f, a, time);
-            ui.text(Font::Body, "All three spells woven", c + glm::vec2(0.0f, -50.0f * s), 18.0f * s, Align::Center, body);
-            ui.text(Font::Body, "Swipe up to return to the portals", c + glm::vec2(0.0f, -16.0f * s), 16.0f * s,
-                    Align::Center, dim);
+            ui.text(Font::Body, "Name, signatures and seal: all done", c + glm::vec2(0.0f, -50.0f * s), 18.0f * s, Align::Center, body);
+            ui.text(Font::Body, finale ? "The final chapter begins..." : "Swipe up to return to the portals",
+                    c + glm::vec2(0.0f, -16.0f * s), 16.0f * s, Align::Center, dim);
         }
+        if (!intro && finale) return;
         const glm::vec2 bc = ui.uvToPx(button_.center);
         const float br = button_.radius * W.y;
         const float pulse = 1.0f + 0.04f * std::sin(time * 4.0f);

@@ -325,7 +325,8 @@ void RichRichGame::reset(float aspect) {
     floaters_.clear();
     deposited_ = pounds_ = 0;
     shownPounds_ = playTime_ = spawnTimer_ = celebrate_ = counterPulse_ = 0.0f;
-    magnetHeld_ = {};
+    force_ = {};
+    nextTimer_ = cashierPulse_ = 0.0f;
     toastTime_ = 10.0f;
     const float edge = 0.20f / std::max(aspect, 0.5f) + 0.02f;   // keep targets clear of the screen edge
     targets_[0] = Target{};
@@ -351,21 +352,36 @@ void RichRichGame::reset(float aspect) {
     for (size_t i = queue_.size(); i > 1; --i) std::swap(queue_[i - 1], queue_[size_t(rand01() * float(i)) % i]);
 }
 
+const glm::vec2 RichRichGame::CASHIER{0.5f, 0.50f};
+
 void RichRichGame::startPlaying() {
     if (phase_ == Phase::Playing) return;
     if (phase_ == Phase::Complete) reset(aspect_);
     phase_ = Phase::Playing;
     phaseTime_ = 0.0f;
-    spawnTimer_ = 0.2f;
+    nextTimer_ = 0.4f;
     button_.reset();
+    events_.push(GameEvent::ButtonConfirm);
 }
 
 void RichRichGame::onSnap() { startPlaying(); }
 
+RichRichGame::Item* RichRichGame::current() {
+    for (Item& it : items_)
+        if (it.active && it.state != ItemState::Depositing) return &it;
+    return nullptr;
+}
+
+float RichRichGame::handForce(const HandState& hand) const {
+    if (!hand.present) return 0.0f;
+    if (hand.fist) return 1.0f;
+    if (hand.open) return -1.0f;
+    return 0.0f;   // in between (a couple of fingers out): no force
+}
+
+// A fist that is pulling the money must not count as a swipe home.
 bool RichRichGame::blocksSwipe(int hand) const {
-    for (const Item& it : items_)
-        if (it.active && it.state == ItemState::Attracted && it.holder == hand) return true;
-    return false;
+    return phase_ == Phase::Playing && hand >= 0 && hand < 2 && force_[hand] > 0.3f;
 }
 
 void RichRichGame::toast(const std::string& text) {
@@ -373,6 +389,7 @@ void RichRichGame::toast(const std::string& text) {
     toastTime_ = 0.0f;
 }
 
+// The cashier serves the next piece: it rises out of the counter.
 void RichRichGame::spawn(float aspect) {
     (void)aspect;
     if (queue_.empty()) return;
@@ -384,24 +401,23 @@ void RichRichGame::spawn(float aspect) {
     it.noteType = std::max(kind, 0);
     it.value = it.coin ? 1 : NOTE_VALUES[it.noteType];
     it.state = ItemState::Entering;
-    it.pos = {0.28f + rand01() * 0.44f, -0.08f};
-    it.home = {it.pos.x, 0.36f + rand01() * 0.22f};
+    it.from = CASHIER + glm::vec2(0.0f, 0.10f);
+    it.pos = it.from;
     it.phase = rand01() * 6.28f;
-    it.flipSpeed = (rand01() < 0.5f ? -1.0f : 1.0f) * (1.6f + rand01() * 1.8f);
-    it.size = it.coin ? 0.034f : 0.036f;
-    it.orbitAngle = rand01() * 6.28f;
+    it.flipSpeed = (rand01() < 0.5f ? -1.0f : 1.0f) * (1.2f + rand01() * 1.0f);
+    it.size = it.coin ? 0.040f : 0.042f;
+    cashierPulse_ = 1.0f;
+    events_.push(GameEvent::RichServe);
     for (Item& slot : items_)
         if (!slot.active) { slot = it; return; }
     if (items_.size() < MAX_ITEMS) items_.push_back(it);
 }
 
 void RichRichGame::deposit(Item& item, Target& target, ParticleSystem& ps, float aspect) {
-    (void)aspect;
     item.state = ItemState::Depositing;
     item.stateTime = 0.0f;
     item.from = item.pos;
     item.target = &target == &targets_[0] ? 0 : 1;
-    item.holder = -1;
     for (int k = 0; k < 14; ++k) {
         Particle* s = ps.emit();
         if (!s) break;
@@ -416,11 +432,13 @@ void RichRichGame::deposit(Item& item, Target& target, ParticleSystem& ps, float
 
 void RichRichGame::update(float dt, const HandState* hands, size_t handCount, float aspect, float time,
                           ParticleSystem& ps) {
+    (void)time;
     dt = std::min(dt, 0.1f);
     aspect_ = aspect;
     phaseTime_ += dt;
     toastTime_ += dt;
     counterPulse_ = std::max(0.0f, counterPulse_ - dt * 2.5f);
+    cashierPulse_ = std::max(0.0f, cashierPulse_ - dt * 2.0f);
     shownPounds_ += (float(pounds_) - shownPounds_) * (1.0f - std::exp(-dt * 6.0f));
     for (auto& f : floaters_) f.age += dt;
     floaters_.erase(std::remove_if(floaters_.begin(), floaters_.end(), [](const Floater& f) { return f.age > 1.3f; }),
@@ -430,9 +448,16 @@ void RichRichGame::update(float dt, const HandState* hands, size_t handCount, fl
         t.shake = std::max(0.0f, t.shake - dt * 2.0f);
         t.fill += (std::min(1.0f, t.count / 6.0f) - t.fill) * (1.0f - std::exp(-dt * 5.0f));
     }
+    // Smoothed force per hand, so a one-frame pose flicker does not jerk the money.
+    for (size_t h = 0; h < 2; ++h) {
+        const float want = (phase_ == Phase::Playing && h < handCount) ? handForce(hands[h]) : 0.0f;
+        force_[h] += (want - force_[h]) * (1.0f - std::exp(-dt * 12.0f));
+    }
 
     if (phase_ != Phase::Playing) {
         if (button_.update(dt, hands, handCount, aspect, phaseTime_ > 0.8f)) startPlaying();
+        if (button_.hovered && !buttonWasHovered_ && phaseTime_ > 0.8f) events_.push(GameEvent::ButtonHover);
+        buttonWasHovered_ = button_.hovered;
         if (phase_ == Phase::Complete) {
             celebrate_ += dt;
             if (celebrate_ < 2.5f) {   // gold fireworks over the mall
@@ -456,24 +481,11 @@ void RichRichGame::update(float dt, const HandState* hands, size_t handCount, fl
 
     if (phase_ == Phase::Playing) {
         playTime_ += dt;
-        int activeCount = 0;
-        for (const Item& it : items_) activeCount += it.active;
-        spawnTimer_ -= dt;
-        if (spawnTimer_ <= 0.0f && !queue_.empty() && activeCount < 6) {
-            spawn(aspect);
-            spawnTimer_ = activeCount < 3 ? 0.35f : 0.8f;
+        // One piece at a time: the next is served once the last one is in.
+        if (!current() && !queue_.empty()) {
+            nextTimer_ -= dt;
+            if (nextTimer_ <= 0.0f) spawn(aspect);
         }
-    }
-
-    // Magnets: an open hand attracts; a fist or a lost hand lets go.
-    std::array<int, 2> carry{};
-    for (const Item& it : items_)
-        if (it.active && it.state == ItemState::Attracted && it.holder >= 0 && it.holder < 2) ++carry[it.holder];
-    std::array<bool, 2> magnet{};
-    for (size_t h = 0; h < std::min<size_t>(handCount, 2); ++h) {
-        const bool on = phase_ == Phase::Playing && hands[h].present && hands[h].magnet;
-        magnetHeld_[h] = on ? 0.0f : magnetHeld_[h] + dt;
-        magnet[h] = on;
     }
 
     for (Item& it : items_) {
@@ -481,79 +493,75 @@ void RichRichGame::update(float dt, const HandState* hands, size_t handCount, fl
         it.phase += dt;
         it.stateTime += dt;
         it.cooldown = std::max(0.0f, it.cooldown - dt);
-        const bool free = it.state == ItemState::Entering || it.state == ItemState::Floating ||
-                          it.state == ItemState::Falling;
-        if (free && it.cooldown <= 0.0f) {
-            int best = -1;
-            float bestD = ATTRACT_RADIUS;
-            for (int h = 0; h < 2; ++h) {
-                if (!magnet[h] || carry[h] >= MAX_CARRY) continue;
-                const float d = aspectDistance(it.pos, hands[h].palm, aspect);
-                if (d < bestD) { bestD = d; best = h; }
-            }
-            if (best >= 0) {
-                it.state = ItemState::Attracted;
-                it.holder = best;
-                it.stateTime = 0.0f;
-                ++carry[best];
-                Particle* s = ps.emit();
-                if (s) {
-                    s->pos = it.pos; s->life = 0.35f; s->size = 0.05f; s->kind = ParticleKind::Glow;
-                    s->color = {1.0f, 0.9f, 0.5f, 0.7f}; s->fadeIn = 0.05f;
-                }
-            }
-        }
+        it.shake = std::max(0.0f, it.shake - dt * 2.5f);
         switch (it.state) {
             case ItemState::Entering: {
-                it.pos.y += (0.30f + 0.1f * std::sin(it.phase * 2.0f)) * dt;
-                it.pos.x += std::sin(it.phase * 1.7f) * 0.06f * dt;
-                if (it.pos.y >= it.home.y) { it.state = ItemState::Floating; it.vel = {0.0f, 0.0f}; it.home.x = it.pos.x; }
+                const float u = std::clamp(it.stateTime / 0.55f, 0.0f, 1.0f);
+                const float e = 1.0f - (1.0f - u) * (1.0f - u) * (1.0f - u);
+                it.pos = glm::mix(it.from, CASHIER, e) + glm::vec2(0.0f, -0.02f * std::sin(u * 3.14159f));
+                if (u >= 1.0f) { it.state = ItemState::Live; it.stateTime = 0.0f; it.vel = {0.0f, 0.0f}; }
                 break;
             }
-            case ItemState::Floating: {
-                it.home.x += std::sin(it.phase * 0.35f + it.orbitAngle) * 0.018f * dt;
-                it.home.x = std::clamp(it.home.x, 0.24f, 0.76f);
-                const glm::vec2 goal = it.home + glm::vec2(0.0f, 0.012f * std::sin(it.phase * 1.3f));
-                it.vel += (goal - it.pos) * 6.0f * dt;
-                it.vel *= std::exp(-3.0f * dt);
-                it.pos += it.vel * dt;
-                break;
-            }
-            case ItemState::Falling:
-            case ItemState::Rejected: {
-                it.vel.y += 0.55f * dt;
-                it.vel *= std::exp(-1.7f * dt);
-                it.pos += it.vel * dt;
-                it.pos.x += std::sin(it.phase * 2.3f) * 0.05f * dt;
-                if (it.state == ItemState::Rejected && it.stateTime > 0.8f) it.state = ItemState::Falling;
-                if (it.state == ItemState::Falling && (it.pos.y > 0.68f || it.stateTime > 2.5f)) {
-                    // Money floats back up instead of being lost.
-                    it.state = ItemState::Floating;
-                    it.home = {std::clamp(it.pos.x, 0.24f, 0.76f), 0.38f + rand01() * 0.18f};
+            case ItemState::Live: {
+                // Hand forces, in aspect-corrected space (x * aspect).
+                glm::vec2 acc(0.0f);
+                bool held = false;
+                for (size_t h = 0; h < std::min<size_t>(handCount, 2); ++h) {
+                    if (!hands[h].present || std::abs(force_[h]) < 0.05f) continue;
+                    glm::vec2 d((hands[h].palm.x - it.pos.x) * aspect, hands[h].palm.y - it.pos.y);
+                    const float dist = glm::length(d);
+                    if (dist > FORCE_RADIUS || dist < 1e-4f) continue;
+                    const glm::vec2 dir = d / dist;
+                    const float fall = 1.0f - dist / FORCE_RADIUS;
+                    if (force_[h] > 0.0f) {
+                        if (dist < HOLD_RADIUS) {   // in the fist: follow the palm closely
+                            held = true;
+                            const float k = 90.0f;
+                            acc += d * k * force_[h];
+                        } else {
+                            acc += dir * (1.6f + 2.6f * fall) * force_[h];
+                        }
+                    } else {
+                        acc += dir * (3.2f * fall * fall + 0.4f * fall) * force_[h];   // push: strongest up close
+                    }
                 }
-                it.pos.x = std::clamp(it.pos.x, 0.02f, 0.98f);
-                break;
-            }
-            case ItemState::Attracted: {
-                const int h = it.holder;
-                if (h < 0 || h > 1 || magnetHeld_[h] > 0.15f) {
-                    it.state = ItemState::Falling;
-                    it.stateTime = 0.0f;
-                    it.holder = -1;
-                    break;
-                }
-                const float ang = it.orbitAngle + time * 1.6f;
-                const float orbit = 0.035f + 0.008f * float(carry[h]);
-                const glm::vec2 goal = hands[h].palm + glm::vec2(std::cos(ang) * orbit / aspect, std::sin(ang) * orbit);
-                const float k = 70.0f, c = 2.0f * std::sqrt(k) * 0.8f;
-                it.vel += ((goal - it.pos) * k - it.vel * c) * dt;
+                glm::vec2 v(it.vel.x * aspect, it.vel.y);
+                v += acc * dt;
+                v *= std::exp(-(held ? 9.0f : 2.4f) * dt);            // air drag; firm when held
+                const float speed = glm::length(v);
+                if (speed > 1.4f) v *= 1.4f / speed;
+                it.vel = glm::vec2(v.x / aspect, v.y);
                 it.pos += it.vel * dt;
+                // Soft walls: the money stays on screen and bounces gently.
+                const float mx = 0.035f, top = 0.16f, bottom = 0.95f;
+                if (it.pos.x < mx) { it.pos.x = mx; it.vel.x = std::abs(it.vel.x) * 0.4f; }
+                if (it.pos.x > 1.0f - mx) { it.pos.x = 1.0f - mx; it.vel.x = -std::abs(it.vel.x) * 0.4f; }
+                if (it.pos.y < top) { it.pos.y = top; it.vel.y = std::abs(it.vel.y) * 0.4f; }
+                if (it.pos.y > bottom) { it.pos.y = bottom; it.vel.y = -std::abs(it.vel.y) * 0.4f; }
+                // Reaching a target: the right one takes the money, the wrong
+                // one bounces it back with a hint.
+                if (it.cooldown <= 0.0f)
+                    for (Target& t : targets_) {
+                        if (aspectDistance(it.pos, t.pos, aspect) > t.radius * 0.85f) continue;
+                        if (t.forCoins == it.coin) deposit(it, t, ps, aspect);
+                        else {
+                            it.cooldown = 0.8f;
+                            it.shake = 1.0f;
+                            glm::vec2 away((it.pos.x - t.pos.x) * aspect, it.pos.y - t.pos.y - 0.05f);
+                            away = glm::length(away) > 1e-4f ? glm::normalize(away) : glm::vec2(0.0f, -1.0f);
+                            it.vel = glm::vec2(away.x / aspect, away.y) * 0.9f;
+                            t.shake = 1.0f;
+                            toast(it.coin ? "Coins belong in the treasure chest" : "Notes belong in the wallet");
+                            events_.push(GameEvent::RichWrong);
+                        }
+                        break;
+                    }
                 break;
             }
             case ItemState::Depositing: {
-                const float u = std::clamp(it.stateTime / 0.45f, 0.0f, 1.0f);
+                const float u = std::clamp(it.stateTime / 0.35f, 0.0f, 1.0f);
                 const Target& t = targets_[it.target];
-                const glm::vec2 ctrl = glm::mix(it.from, t.pos, 0.5f) - glm::vec2(0.0f, 0.12f);
+                const glm::vec2 ctrl = glm::mix(it.from, t.pos, 0.5f) - glm::vec2(0.0f, 0.06f);
                 it.pos = (1 - u) * (1 - u) * it.from + 2 * (1 - u) * u * ctrl + u * u * (t.pos - glm::vec2(0.0f, 0.02f));
                 if (u >= 1.0f) {
                     it.active = false;
@@ -562,7 +570,10 @@ void RichRichGame::update(float dt, const HandState* hands, size_t handCount, fl
                     tt.bounce = 1.0f;
                     ++deposited_;
                     pounds_ += it.value;
+                    events_.push(it.coin ? GameEvent::RichCoin : GameEvent::RichCash);
+                    if (deposited_ == TOTAL_ITEMS / 2) events_.push(GameEvent::RichHalfway);
                     counterPulse_ = 1.0f;
+                    nextTimer_ = 0.6f;
                     floaters_.push_back({t.pos - glm::vec2(0.0f, 0.13f), "+" + std::to_string(it.value) + " EGP", 0.0f,
                                          {1.0f, 0.88f, 0.45f}});
                     for (int k = 0; k < 40; ++k) {
@@ -583,36 +594,19 @@ void RichRichGame::update(float dt, const HandState* hands, size_t handCount, fl
                 break;
             }
         }
-        // Reaching a target: the right one takes the money, the wrong one
-        // bounces it back with a hint.
-        if (it.state == ItemState::Attracted || it.state == ItemState::Falling) {
-            for (Target& t : targets_) {
-                if (aspectDistance(it.pos, t.pos, aspect) > t.radius) continue;
-                if (t.forCoins == it.coin) deposit(it, t, ps, aspect);
-                else {
-                    it.state = ItemState::Rejected;
-                    it.stateTime = 0.0f;
-                    it.holder = -1;
-                    it.cooldown = 1.0f;
-                    const glm::vec2 away = glm::normalize(glm::vec2((it.pos.x - t.pos.x) * aspect, -0.6f));
-                    it.vel = glm::vec2(away.x / aspect, away.y) * 0.9f;
-                    t.shake = 1.0f;
-                    toast(it.coin ? "Coins belong in the treasure chest" : "Notes belong in the wallet");
-                }
-                break;
-            }
-        }
     }
-    // Targets glow when a carried item belongs in them.
+    // The right target glows while its kind of money is in play.
+    const Item* live = nullptr;
+    for (const Item& it : items_)
+        if (it.active && it.state != ItemState::Depositing) live = &it;
     for (Target& t : targets_) {
-        bool wanted = false;
-        for (const Item& it : items_)
-            if (it.active && it.state == ItemState::Attracted && it.coin == t.forCoins) wanted = true;
+        const bool wanted = live && live->coin == t.forCoins;
         t.highlight += ((wanted ? 1.0f : 0.0f) - t.highlight) * (1.0f - std::exp(-dt * 8.0f));
     }
 
     if (phase_ == Phase::Playing && deposited_ >= TOTAL_ITEMS) {
         phase_ = Phase::Complete;
+        events_.push(GameEvent::RichVictory);
         phaseTime_ = 0.0f;
         celebrate_ = 0.0f;
         button_.reset();
@@ -630,13 +624,13 @@ void RichRichGame::drawMoney(const std::vector<const Item*>& list, float aspect,
     for (const Item* it : list) {
         float scale = 1.0f, alpha = std::clamp((it->pos.y + 0.08f) / 0.08f, 0.0f, 1.0f);
         if (it->state == ItemState::Depositing) {
-            const float u = std::clamp(it->stateTime / 0.45f, 0.0f, 1.0f);
+            const float u = std::clamp(it->stateTime / 0.35f, 0.0f, 1.0f);
             scale = 1.0f - 0.65f * u * u;
         }
         const float halfH = it->size * 2.0f * scale;   // NDC units
         const float halfW = it->coin ? halfH : halfH * NOTE_ASPECT;
         const float spin = it->coin ? 0.0f : 0.35f * std::sin(it->phase * 1.7f);
-        const float flip = it->state == ItemState::Attracted ? it->phase * it->flipSpeed * 1.6f : it->phase * it->flipSpeed;
+        const float flip = it->phase * it->flipSpeed;
         instance_.insert(instance_.end(), {it->pos.x * 2.0f - 1.0f, 1.0f - it->pos.y * 2.0f, halfW, halfH, spin, flip,
                                            alpha, it->coin ? 10.0f : float(it->noteType)});
     }
@@ -686,52 +680,144 @@ void RichRichGame::drawTarget(Ui& ui, const Target& t, float time, bool wanted) 
     glBindVertexArray(propVao_);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glBindVertexArray(0);
+    // Name plate: dark lettering on light gold, readable over the bright mall.
+    const char* name = t.forCoins ? "TREASURE CHEST" : "WALLET";
+    const char* kind = t.forCoins ? "coins" : "notes";
+    const glm::vec2 plate = c + glm::vec2(0.0f, rPx * 1.25f + 8.0f * s);
+    const float plateHalfW = std::max(ui.measure(Font::Bold, name, 16.0f * s), 60.0f * s) * 0.5f + 18.0f * s;
+    PanelStyle pl;
+    pl.top = glm::vec4(1.0f, 0.95f, 0.80f, 0.96f);
+    pl.bottom = glm::vec4(0.95f, 0.82f, 0.55f, 0.96f);
+    pl.border = glm::vec4(glm::mix(glm::vec3(0.55f, 0.36f, 0.08f), col, 0.4f * t.highlight), 1.0f);
+    pl.borderWidth = 1.5f + 1.5f * t.highlight;
+    pl.glow = glm::vec4(col, wanted ? 0.6f : 0.0f);
+    pl.glowRadius = 10.0f * s;
+    pl.shadow = 0.35f;
+    ui.panel(plate, glm::vec2(plateHalfW, 21.0f * s), 10.0f * s, pl);
     TextStyle label;
-    label.color = glm::vec4(1.0f, 0.95f, 0.85f, 0.95f);
-    label.glow = glm::vec4(col, wanted ? 0.7f : 0.3f);
-    label.glowWidth = 6.0f * s;
-    ui.text(Font::Bold, t.forCoins ? "TREASURE CHEST" : "WALLET", c + glm::vec2(0.0f, rPx * 1.25f), 15.0f * s,
-            Align::Center, label);
-    TextStyle sub;
-    sub.color = glm::vec4(1.0f, 1.0f, 1.0f, 0.65f);
-    ui.text(Font::Body, t.forCoins ? "coins" : "notes", c + glm::vec2(0.0f, rPx * 1.25f + 19.0f * s), 13.0f * s,
-            Align::Center, sub);
+    label.color = glm::vec4(0.22f, 0.11f, 0.02f, 1.0f);
+    label.shadow = glm::vec4(1.0f, 1.0f, 1.0f, 0.35f);
+    label.shadowOffset = glm::vec2(0.0f, 1.0f);
+    label.shadowBlur = 0.0f;
+    ui.text(Font::Bold, name, plate + glm::vec2(0.0f, -6.0f * s), 16.0f * s, Align::Center, label);
+    TextStyle sub = label;
+    sub.color = glm::vec4(0.38f, 0.24f, 0.08f, 1.0f);
+    ui.text(Font::Body, kind, plate + glm::vec2(0.0f, 10.0f * s), 12.0f * s, Align::Center, sub);
+}
+
+void RichRichGame::drawCashier(Ui& ui, float time) {
+    (void)time;
+    const float s = ui.scale();
+    const glm::vec2 c = ui.uvToPx(CASHIER + glm::vec2(0.0f, 0.105f));
+    const float pulse = cashierPulse_;
+    // The counter: dark polished wood with a gold trim and a glowing slot.
+    ui.glow(c + glm::vec2(0.0f, -14.0f * s), 110.0f * s, glm::vec4(1.0f, 0.78f, 0.35f, 0.18f + 0.35f * pulse));
+    PanelStyle body;
+    body.top = glm::vec4(0.36f, 0.20f, 0.08f, 0.97f);
+    body.bottom = glm::vec4(0.17f, 0.08f, 0.03f, 0.97f);
+    body.border = glm::vec4(1.0f, 0.80f, 0.38f, 0.95f);
+    body.borderWidth = 2.0f;
+    body.glow = glm::vec4(1.0f, 0.75f, 0.3f, 0.25f + 0.4f * pulse);
+    body.glowRadius = 12.0f * s;
+    body.shadow = 0.5f;
+    ui.panel(c, glm::vec2(95.0f, 30.0f) * s, 12.0f * s, body);
+    PanelStyle slot;   // the glowing slot the money comes out of
+    slot.top = glm::vec4(1.0f, 0.88f, 0.55f, 0.9f);
+    slot.bottom = glm::vec4(0.9f, 0.6f, 0.2f, 0.9f);
+    slot.border = glm::vec4(0.0f);
+    slot.glow = glm::vec4(1.0f, 0.8f, 0.35f, 0.5f + 0.5f * pulse);
+    slot.glowRadius = 10.0f * s;
+    slot.shadow = 0.0f;
+    ui.panel(c + glm::vec2(0.0f, -30.0f * s), glm::vec2(60.0f, 3.5f) * s, 3.5f * s, slot);
+    PanelStyle pl;     // name plate with dark lettering, like the targets
+    pl.top = glm::vec4(1.0f, 0.95f, 0.80f, 0.97f);
+    pl.bottom = glm::vec4(0.95f, 0.82f, 0.55f, 0.97f);
+    pl.border = glm::vec4(0.55f, 0.36f, 0.08f, 1.0f);
+    pl.borderWidth = 1.5f;
+    pl.shadow = 0.0f;
+    ui.panel(c + glm::vec2(0.0f, 6.0f * s), glm::vec2(62.0f, 13.0f) * s, 7.0f * s, pl);
+    TextStyle name;
+    name.color = glm::vec4(0.22f, 0.11f, 0.02f, 1.0f);
+    name.shadow = glm::vec4(0.0f);
+    name.tracking = 0.12f;
+    ui.text(Font::Bold, "CASHIER", c + glm::vec2(0.0f, 6.0f * s), 13.0f * s, Align::Center, name);
+    if (phase_ == Phase::Playing) {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%d more after this", int(queue_.size()));
+        TextStyle sub;
+        sub.color = glm::vec4(0.22f, 0.11f, 0.02f, 0.95f);
+        sub.shadow = glm::vec4(0.0f);
+        PanelStyle tag = pl;
+        tag.top.a = tag.bottom.a = 0.88f;
+        const glm::vec2 tc = c + glm::vec2(0.0f, 46.0f * s);
+        ui.panel(tc, glm::vec2(ui.measure(Font::Body, buf, 12.0f * s) * 0.5f + 12.0f * s, 11.0f * s), 11.0f * s, tag);
+        ui.text(Font::Body, buf, tc, 12.0f * s, Align::Center, sub);
+    }
 }
 
 void RichRichGame::renderBack(Ui& ui, float aspect, float time) {
+    (void)aspect;
     for (const Target& t : targets_) drawTarget(ui, t, time, t.highlight > 0.5f);
-    drawList_.clear();
-    for (const Item& it : items_)
-        if (it.active && it.state != ItemState::Attracted && it.state != ItemState::Depositing) drawList_.push_back(&it);
-    drawMoney(drawList_, aspect, time, false, ui);
-    // Gentle glow on loose money so it reads against the busy mall.
-    for (const Item* it : drawList_)
-        ui.glow(ui.uvToPx(it->pos), it->size * ui.size().y * 2.2f, glm::vec4(1.0f, 0.9f, 0.6f, 0.12f));
+    drawCashier(ui, time);
 }
 
 void RichRichGame::renderFront(Ui& ui, const HandState* hands, size_t handCount, float aspect, float time) {
     const float s = ui.scale();
     const glm::vec2 W = ui.size();
-    // Magnet fields around open hands.
+    // Force fields: a fist pulls (gold rings flowing in), an open hand pushes
+    // (blue ripples flowing out). A beam links the hand to the money it moves.
+    const Item* live = nullptr;
+    for (const Item& it : items_)
+        if (it.active && it.state == ItemState::Live) live = &it;
     if (phase_ == Phase::Playing) {
         for (size_t h = 0; h < std::min<size_t>(handCount, 2); ++h) {
             if (!hands[h].present) continue;
+            const float f = force_[h];
             const glm::vec2 c = ui.uvToPx(hands[h].palm);
-            const float r = ATTRACT_RADIUS * W.y;
-            if (hands[h].magnet) {
-                ui.glow(c, r * 0.9f, glm::vec4(1.0f, 0.8f, 0.35f, 0.22f));
-                for (int k = 0; k < 4; ++k)
-                    ui.ring(c, r * (0.92f + 0.05f * std::sin(time * 3.0f)), 2.5f * s, glm::vec4(1.0f, 0.85f, 0.4f, 0.55f),
-                            6.0f * s, time * 0.35f + float(k) * 0.25f, 0.12f);
-            } else {
-                ui.ring(c, r * 0.45f, 2.0f * s, glm::vec4(0.8f, 0.8f, 0.9f, 0.35f), 0.0f);
+            const float a = std::min(1.0f, std::abs(f));
+            if (a < 0.05f) {
+                ui.ring(c, 26.0f * s, 2.0f * s, glm::vec4(1.0f, 1.0f, 1.0f, 0.35f), 0.0f);
+                continue;
             }
+            const bool pull = f > 0.0f;
+            const glm::vec3 col = pull ? glm::vec3(1.0f, 0.78f, 0.30f) : glm::vec3(0.45f, 0.85f, 1.0f);
+            const float R = 95.0f * s;
+            ui.glow(c, R * 0.8f, glm::vec4(col, 0.30f * a));
+            for (int k = 0; k < 3; ++k) {
+                float u = std::fmod(time * 1.3f + float(k) / 3.0f, 1.0f);
+                if (pull) u = 1.0f - u;   // rings shrink into the fist
+                const float fade = std::sin(u * 3.14159f);
+                ui.ring(c, R * (0.25f + 0.85f * u), 2.5f * s, glm::vec4(col, 0.7f * fade * a), 6.0f * s);
+            }
+            if (live) {
+                const float dist = aspectDistance(hands[h].palm, live->pos, aspect);
+                if (dist < FORCE_RADIUS) {
+                    const float k = (1.0f - dist / FORCE_RADIUS) * a;
+                    ui.line(c, ui.uvToPx(live->pos), (2.0f + 3.0f * k) * s, glm::vec4(col, 0.75f * k), 10.0f * s);
+                }
+            }
+            const char* word = pull ? "PULL" : "PUSH";   // dark-on-light tag
+            PanelStyle tag;
+            tag.top = glm::vec4(glm::mix(col, glm::vec3(1.0f), 0.55f), 0.92f * a);
+            tag.bottom = glm::vec4(glm::mix(col, glm::vec3(1.0f), 0.25f), 0.92f * a);
+            tag.border = glm::vec4(0.0f);
+            tag.shadow = 0.3f * a;
+            const glm::vec2 tc = c + glm::vec2(0.0f, 62.0f * s);
+            ui.panel(tc, glm::vec2(30.0f, 11.0f) * s, 11.0f * s, tag);
+            TextStyle tt;
+            tt.color = glm::vec4(0.12f, 0.07f, 0.02f, a);
+            tt.shadow = glm::vec4(0.0f);
+            tt.tracking = 0.1f;
+            ui.text(Font::Bold, word, tc, 12.0f * s, Align::Center, tt);
         }
     }
     drawList_.clear();
     for (const Item& it : items_)
-        if (it.active && (it.state == ItemState::Attracted || it.state == ItemState::Depositing)) drawList_.push_back(&it);
-    drawMoney(drawList_, aspect, time, true, ui);
+        if (it.active) drawList_.push_back(&it);
+    for (const Item* it : drawList_)   // the piece in play glows so it reads against the mall
+        ui.glow(ui.uvToPx(it->pos), it->size * W.y * 3.4f,
+                glm::vec4(glm::mix(glm::vec3(1.0f, 0.85f, 0.45f), glm::vec3(1.0f, 0.3f, 0.25f), it->shake), 0.35f));
+    drawMoney(drawList_, aspect, time, false, ui);
 
     for (const Floater& f : floaters_) {
         const float a = 1.0f - std::clamp((f.age - 0.7f) / 0.6f, 0.0f, 1.0f);
@@ -831,27 +917,32 @@ void RichRichGame::renderFront(Ui& ui, const HandState* hands, size_t handCount,
         TextStyle dim = body;
         dim.color.a = 0.7f * a;
         if (intro) {
-            ui.text(Font::Title, "I Want to Rich Rich", c + glm::vec2(0.0f, -200.0f * s), 36.0f * s, Align::Center, title);
+            ui.text(Font::Title, "RICH RICH", c + glm::vec2(0.0f, -200.0f * s), 36.0f * s, Align::Center, title);
             const float rowX = c.x - 250.0f * s;
-            const float y0 = c.y - 135.0f * s;
-            ui.icon(Icon::Hand, glm::vec2(rowX + 20.0f * s, y0), 18.0f * s, glm::vec4(1.0f, 0.85f, 0.45f, a), 6.0f * s);
-            ui.text(Font::Body, "Open your hand near the money - it flies to you", glm::vec2(rowX + 50.0f * s, y0), 17.0f * s,
+            const float y0 = c.y - 140.0f * s;
+            const float gap = 44.0f * s;
+            ui.icon(Icon::Star, glm::vec2(rowX + 20.0f * s, y0), 15.0f * s, glm::vec4(1.0f, 0.85f, 0.45f, a), 6.0f * s);
+            ui.text(Font::Body, "The cashier hands out money one piece at a time", glm::vec2(rowX + 50.0f * s, y0),
+                    17.0f * s, Align::Left, body);
+            ui.disc(glm::vec2(rowX + 20.0f * s, y0 + gap), 13.0f * s, glm::vec4(1.0f, 0.85f, 0.4f, a),
+                    glm::vec4(1.0f, 0.65f, 0.2f, a), glm::vec4(0.0f), 0.0f, 10.0f * s, glm::vec4(1.0f, 0.75f, 0.3f, 0.6f * a));
+            ui.text(Font::Body, "Make a FIST to pull it toward your hand", glm::vec2(rowX + 50.0f * s, y0 + gap), 17.0f * s,
                     Align::Left, body);
-            ui.disc(glm::vec2(rowX + 20.0f * s, y0 + 46.0f * s), 15.0f * s, glm::vec4(0.82f, 0.84f, 0.86f, a),
+            ui.ring(glm::vec2(rowX + 20.0f * s, y0 + 2.0f * gap), 12.0f * s, 3.0f * s, glm::vec4(0.5f, 0.85f, 1.0f, a), 8.0f * s);
+            ui.text(Font::Body, "OPEN your hand to push it away", glm::vec2(rowX + 50.0f * s, y0 + 2.0f * gap), 17.0f * s,
+                    Align::Left, body);
+            ui.disc(glm::vec2(rowX + 20.0f * s, y0 + 3.0f * gap), 13.0f * s, glm::vec4(0.82f, 0.84f, 0.86f, a),
                     glm::vec4(0.93f, 0.73f, 0.30f, a), glm::vec4(0.6f, 0.45f, 0.15f, a), 3.0f * s);
-            ui.text(Font::Body, "Coins go into the treasure chest", glm::vec2(rowX + 50.0f * s, y0 + 46.0f * s), 17.0f * s,
+            ui.text(Font::Body, "Coins go into the treasure chest", glm::vec2(rowX + 50.0f * s, y0 + 3.0f * gap), 17.0f * s,
                     Align::Left, body);
             PanelStyle note;
             note.top = glm::vec4(0.55f, 0.78f, 0.58f, a);
             note.bottom = glm::vec4(0.35f, 0.6f, 0.4f, a);
             note.border = glm::vec4(0.2f, 0.4f, 0.25f, a);
             note.shadow = 0.0f;
-            ui.panel(glm::vec2(rowX + 20.0f * s, y0 + 92.0f * s), glm::vec2(19.0f, 10.0f) * s, 2.0f * s, note);
-            ui.text(Font::Body, "Notes go into the wallet", glm::vec2(rowX + 50.0f * s, y0 + 92.0f * s), 17.0f * s,
+            ui.panel(glm::vec2(rowX + 20.0f * s, y0 + 4.0f * gap), glm::vec2(19.0f, 10.0f) * s, 2.0f * s, note);
+            ui.text(Font::Body, "Notes go into the wallet", glm::vec2(rowX + 50.0f * s, y0 + 4.0f * gap), 17.0f * s,
                     Align::Left, body);
-            ui.icon(Icon::Cross, glm::vec2(rowX + 20.0f * s, y0 + 138.0f * s), 13.0f * s, glm::vec4(1.0f, 0.6f, 0.5f, a));
-            ui.text(Font::Body, "Make a fist to drop what you carry", glm::vec2(rowX + 50.0f * s, y0 + 138.0f * s),
-                    17.0f * s, Align::Left, body);
         } else {
             ui.text(Font::Title, "Rich Rich!", c + glm::vec2(0.0f, -190.0f * s), 46.0f * s, Align::Center, title);
             char buf[96];

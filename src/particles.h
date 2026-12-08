@@ -13,7 +13,8 @@
 #include <cstdint>
 #include <vector>
 
-enum class ParticleKind : uint8_t { Smoke = 0, Glow = 1, Spark = 2, Mote = 3 };
+// Heart: a small glossy heart (romance effects), drawn "over" like smoke.
+enum class ParticleKind : uint8_t { Smoke = 0, Glow = 1, Spark = 2, Mote = 3, Heart = 4 };
 
 struct Particle {
     glm::vec2 pos{0.5f}, vel{0.0f};

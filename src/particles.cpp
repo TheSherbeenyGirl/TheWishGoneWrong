@@ -64,6 +64,15 @@ void main(){
         float rays=exp(-abs(Q.x)*16.0)*exp(-abs(Q.y)*2.6)+exp(-abs(Q.y)*16.0)*exp(-abs(Q.x)*2.6);
         float g=(core+rays*0.8)*(1.0-smoothstep(0.8,1.0,r));
         Frag=vec4(Col.rgb*Col.a*g,0.0);
+    }else if(Kind==4){
+        vec2 q=Q*1.25; q.y=-q.y+0.25;                      // heart, point down
+        q.x=abs(q.x);
+        float d;
+        if(q.y+q.x>1.0) d=sqrt(dot(q-vec2(0.25,0.75),q-vec2(0.25,0.75)))-sqrt(2.0)/4.0;
+        else d=sqrt(min(dot(q-vec2(0.0,1.0),q-vec2(0.0,1.0)),dot(q-0.5*max(q.x+q.y,0.0),q-0.5*max(q.x+q.y,0.0))))*sign(q.x-q.y);
+        float a=smoothstep(0.06,-0.02,d)*Col.a;
+        vec3 c=Col.rgb*(0.85+0.35*smoothstep(0.4,-0.2,length(Q-vec2(-0.3,-0.35))));
+        Frag=vec4(c*a,a);
     }else{
         float tw=0.6+0.4*sin(time*7.0+Seed*40.0);
         float g=exp(-r*r*7.0)*tw;
