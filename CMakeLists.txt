@@ -19,6 +19,13 @@ find_package(ALSA REQUIRED)
 
 add_executable(model_viewer
     src/model_viewer.cpp
+    src/gfx.cpp
+    src/ui.cpp
+    src/particles.cpp
+    src/gestures.cpp
+    src/portals.cpp
+    src/rich_game.cpp
+    src/spell_game.cpp
     src/glad.c
 )
 
@@ -35,3 +42,10 @@ target_link_libraries(model_viewer PRIVATE
     ${OpenCV_LIBS}
     ALSA::ALSA
 )
+
+# Gesture logic tests (no window or GPU needed): ctest, or ./gesture_tests
+add_executable(gesture_tests tests/gesture_tests.cpp src/gestures.cpp)
+target_include_directories(gesture_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(gesture_tests PRIVATE glm::glm)
+enable_testing()
+add_test(NAME gesture_tests COMMAND gesture_tests)

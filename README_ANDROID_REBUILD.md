@@ -6,46 +6,66 @@ This is an interactive AR prototype for the existing Ubuntu / C++ OpenGL project
 
 - Android phone camera streamed over the same Wi-Fi using the **IP Webcam** Android app.
 - Python reads the phone's MJPEG stream in its normal, unmirrored orientation.
-- MediaPipe tracks one hand. The index fingertip drives interactions; confidence-gated landmarks use adaptive One Euro filtering.
-- Video frames travel to C++ over length-prefixed TCP, avoiding oversized UDP JPEG datagrams.
-- Hand/gesture data travels to C++ over UDP using one documented packet format.
-- C++ displays the camera and the textured `assets/models/lamp.glb`. A finger snap makes the lamp appear on the printed ArUco marker; covering it with your hand releases smoke that fills the screen, then the two wishes appear.
-- The Rich mission is a hand-touch money collection game. The Cool mission asks for one, two, then three extended fingers.
+- MediaPipe tracks **up to two hands** (`TWGW_MAX_HANDS`, default 2). Inference
+  runs on a worker thread so the video stream never waits for it, and each hand
+  keeps its slot (hand 1 / hand 2) while it stays in view.
+- Video frames travel to C++ over length-prefixed TCP; hands over the unchanged
+  H2PK UDP packet. Pinch, open palm, fist and swipe are classified in C++ from
+  the 21 landmarks, so the protocol did not change.
+- The story: **snap** -> soft particle smoke swirls up and the lamp materialises
+  through it -> the smoke clears -> the **lamp awakens** (warm glow, brighter
+  gold, a tremble and a golden energy pulse) -> **three portals** emerge from the
+  lamp -> rest a hand inside a portal for 1.5 s to enter it -> mini-game ->
+  **swipe up** to return to the portals.
+- Portals: gold **I Want to Rich Rich**, purple **The Final Treat**, and a blue
+  third portal that is locked ("Coming soon").
+- **I Want to Rich Rich** (in your mall): open your hand near the floating coins
+  and notes and they fly to it; carry coins to the treasure chest and notes to
+  the wallet. Both hands work at once. Make a fist to drop what you carry.
+- **The Final Treat**: pinch a rune to pick it up and drop it into its numbered
+  circle to match the spell at the top. Correct runes light up and energy flows
+  between neighbours; a wrong rune shakes and floats back so you can try
+  again. Three spells of 3, 4 and 5 runes.
 
 ## Important limitations (honest)
 
-This uses a phone RGB camera, not a depth camera. Hand-over-marker detection and screen-space money collisions are 2D interactions; phone and camera placement affect tracking quality. The mission backdrops are lightweight OpenGL scenes. Live phone tracking and collision quality still need to be checked with the intended phone and marker setup.
+This uses a phone RGB camera, not a depth camera. Portal hovering, money attraction and rune grabbing are 2D screen-space interactions; phone and camera placement affect tracking quality. Every stage and gesture has been exercised with synthetic hands (autoplay and the gesture tests), but the pinch, swipe and snap thresholds still need tuning against live phone tracking.
 
 ## 1. Project layout
 
-- `src/model_viewer.cpp` – the renderer and the whole story flow
+- `src/model_viewer.cpp` – networking, lamp rendering, the story stages, autoplay
+- `src/gestures.*` – pinch / open / fist classification, swipe-up detector, dwell buttons
+- `src/particles.*` – the soft particle system (smoke, glow, sparks, motes)
+- `src/portals.*` – the three shader portals and dwell selection
+- `src/rich_game.*` – "I Want to Rich Rich"
+- `src/spell_game.*` – "The Final Treat"
+- `src/ui.*`, `src/gfx.*` – SDF text, panels, rings, icons; shader helpers
+- `tests/gesture_tests.cpp` – gesture tests (no window or phone needed)
+- `assets/fonts/` – DejaVu fonts used by the UI (free licence included)
 - `python/phone_sender.py` – phone video, hand tracking and marker pose
 - `assets/models/lamp.glb` – the lamp
-- `assets/audio/1.wav` – the audio played while the smoke covers the screen
-  (not added yet; until it exists the smoke holds silently for 3 seconds)
+- `assets/audio/1.wav` – narration played as the lamp is summoned (optional)
 
 ### The wish worlds
 
-The disco is drawn entirely in OpenGL fragment shaders. The mall is your 3D model
-(`assets/models/mall.glb`) drawn over a shader backdrop:
+The rich wish takes place in your 3D mall (`assets/models/mall.glb`) drawn over a
+shader backdrop:
 
-- **Disco (cool wish):** a beat-lit dance floor, sweeping coloured spotlight
-  beams and mirror-ball sparkles.
 - **Mall (rich wish):** your `mall.glb` model in its own colours, under
   neutral white light with a slow look-around, over an evening glow with
   colourful shop lights and sparkles.
   In the mall, hold **Shift** and use W/A/S/D/Q/E to move the view, the arrows to
   look around and `[` / `]` to zoom; **Shift+P** saves it to `assets/models/mall.cam`.
 - **Entering a world:** a white flash, then a glowing ring opens the scene
-  with warp streaks, the lights switch on one by one and the title bounces in.
-  Then **snap to start** the game (it shows "GO!").
+  with warp streaks and the lights switch on one by one. Then rest your hand on
+  START (or snap) to begin.
 - **Your hand:** a glowing hand is drawn from the tracked landmarks, so it is
   always visible in the scene; the real hand from the camera is laid on top
   when its mask is available.
 - **Money:** stylised Egyptian pound notes (10, 20, 50, 100, 200) drawn by the
-  money shader: a mosque and Western numerals on the front, pyramids and
-  Arabic-Indic numerals on the back. They flip as they fall, showing both sides.
-  The score adds up each note's value in EGP.
+  money shader (a mosque and Western numerals on the front, pyramids and
+  Arabic-Indic numerals on the back) and bimetallic 1-pound coins. The counter
+  adds up each deposit in EGP.
 
 ### Files you add
 
@@ -54,13 +74,21 @@ The disco is drawn entirely in OpenGL fragment shaders. The mall is your 3D mode
 | Mall model | `assets/models/mall.glb` |
 | Smoke audio | `assets/audio/1.wav` |
 | Rich wish audio | `assets/audio/wish_rich.wav` (`wish rich.wav` also accepted) |
-| Optional money pictures | `assets/textures/money/*.png`, which replace the drawn notes |
 
 Audio must be WAV (PCM or float, any sample rate).
 
-**Quick testing:** `TWGW_START=rich ./build/model_viewer` (or `cool`) opens a
-wish world directly without the phone. `TWGW_SCREENSHOT=shot.png` saves a frame
-after `TWGW_SCREENSHOT_AFTER` seconds (default 3) and quits.
+**Quick testing without the phone:**
+
+- `TWGW_START=awaken|portals|rich|treat ./build/model_viewer` jumps ahead.
+- `TWGW_AUTOPLAY=1 ./build/model_viewer` plays the whole experience with
+  synthetic hands that go through the same filters and gesture code as real
+  ones: snap, summon, portals, Rich Rich (including one wrong deposit), swipe
+  home, The Final Treat (including one wrong rune), swipe home, and the locked
+  portal. Add `TWGW_AUTOPLAY_QUIT=1` to close when it is done.
+- `TWGW_SCREENSHOT=shot.png` saves a frame after `TWGW_SCREENSHOT_AFTER`
+  seconds (default 3) and quits; `TWGW_SHOTS=5,10,12.5` with
+  `TWGW_SHOT_PREFIX=out/shot_` saves several; `TWGW_QUIT_AFTER=30` quits.
+- `./build/gesture_tests` (or `ctest --test-dir build`) runs the gesture tests.
 
 ## 2. Android phone setup
 
@@ -90,26 +118,16 @@ The project previously used MediaPipe 0.10.21. These pinned versions are intende
 
 ## 4. Build the C++ application
 
-The C++ source uses the same family of dependencies as your working OpenGL / Assimp viewer:
-- GLAD
-- GLFW
-- GLM
-- Assimp
-- stb_image
-
-Keep your existing CMakeLists.txt / target configuration. It should compile `src/model_viewer.cpp` into the existing `model_viewer` executable. Then:
+Dependencies: GLAD (bundled), GLFW, GLM, Assimp, OpenCV, ALSA, stb_image and
+stb_truetype (`libstb-dev`). No new libraries were added.
 
 ```bash
-cmake --build build --target model_viewer -j
+cmake -S . -B build
+cmake --build build -j
+./build/gesture_tests
 ```
 
-If your CMake target has a different name, use that target name. If compilation fails, send the **first actual compiler error**, not the entire build log.
-
-The model must exist here:
-
-```text
-assets/models/lamp.glb
-```
+The model must exist at `assets/models/lamp.glb`.
 
 ## 5. Run (two terminals)
 
@@ -148,19 +166,26 @@ runs on the laptop itself.
 ## 6. Interaction test
 
 1. **Snap.** Snap your fingers. The laptop microphone listens for the click,
-   and the camera also watches for a thumb + middle finger pinch that springs
-   open. Either one makes the lamp appear on the marker. (`Space` = test snap.)
-   If snaps are missed or claps trigger it, set `TWGW_SNAP_THRESHOLD`
-   (default `0.03`; lower = more sensitive). `D` shows the live mic level.
-2. **Cover the lamp.** Hold your hand over the marker (the lamp) for half a
-   second. Smoke pours out of the spout, fills the screen, and stays while
-   `assets/audio/1.wav` plays. (`C` = test cover; `D` shows cover %.)
-3. **Choose a wish.** When the smoke clears, two boxes appear:
-   1. I want to be cool, 2. I want to be rich. Rest your hand on one until
-   its bar fills (about 1 second). (`1` / `2` = test choice.)
-4. Rich (mall): after the intro, snap to start. Egyptian pound notes fall from the top; touch them with any part of your hand to catch them. Every bill that reaches the bottom costs one of 3 hearts. Catch 15 to win; at 0 hearts snap (or press `Enter`) to try again.
-5. Cool (disco): after the intro, snap to start, then hold one, then two, then three fingers extended, in order. Each gesture must remain steady briefly before it advances.
-6. Press `Enter` after mission completion to start again from the snap. Press `D` at any time to show landmarks, fingertip, confidence, detected gesture, marker corners, cover %, mic level, and collection status.
+   and the camera watches both hands for a thumb + middle finger pinch that
+   springs open. (`Space` = test snap.) If snaps are missed or claps trigger
+   it, set `TWGW_SNAP_THRESHOLD` (default `0.03`; lower = more sensitive).
+2. **Summoning.** Smoke swirls up from the marker (or the centre of the view
+   without one), the lamp materialises inside it and the smoke clears.
+3. **Awakening.** The lamp glows, trembles and releases a golden pulse.
+4. **Portals.** Three portals rise out of the lamp. Point into a portal and
+   hold still: a ring fills over 1.5 s, then the portal swallows the view.
+   The blue portal stays locked. (`1` / `2` / `3` = test choice.)
+5. **I Want to Rich Rich.** Rest a hand on START (or snap). Open your hand near
+   the money to attract it, carry coins to the chest and notes to the wallet.
+   Deposit all 12 to win; AGAIN replays. (`Enter` = start/again.)
+6. **The Final Treat.** Rest a hand on START (or snap). Pinch a rune, carry it
+   to its numbered circle, open your fingers to drop it. Three spells.
+7. **Swipe up** in either game: move an open hand quickly from the bottom of
+   the view to the top. It is ignored while you pinch or carry something.
+   The hint at the bottom lights up as a swipe is recognised. (`H` = test home.)
+
+Press `D` at any time to show landmarks, pinch ratio, finger count, open /
+fist / pinch state and marker corners.
 
 ## Network protocol (Python and C++ must match)
 
@@ -172,7 +197,7 @@ runs on the laptop itself.
 - Camera frames: TCP port `5006`, each frame is `4-byte big-endian JPEG length`
   followed by JPEG bytes.
 - Hand landmarks/confidence: UDP port `5005`, binary `H2PK` packets with two
-  256-byte records (the game uses the first, one-hand record). Total datagram size is 520 bytes.
+  256-byte records, one per tracked hand (slot 1 and slot 2). Total datagram size is 520 bytes.
 - Marker pose: UDP port `5007`, binary `ARUC` packets.
 - Hand mask/depth: TCP port `5008`, length-prefixed `HOCC` packets.
 
@@ -180,16 +205,16 @@ runs on the laptop itself.
 
 - **Phone stream unavailable:** confirm IP Webcam is running, both devices share a LAN, and the access point permits device-to-device traffic. For a nonstandard camera port or network isolation, use the environment overrides above.
 - **Renderer not found:** start `model_viewer`, allow UDP discovery and the configured stream ports through the laptop firewall, and confirm the sender and laptop share a LAN. The normal Ubuntu workflow discovers over loopback.
-- **No hands:** improve lighting, keep one hand and its index fingertip inside frame, and check the confidence readout in hand debug mode.
-- **Covering the lamp does not start the smoke:** confirm the printed marker is ID 0 from the 4x4_50 dictionary and was seen before you covered it; press `D` and check that COVER rises above 55%.
-- **Missing audio:** the renderer reports each missing WAV path at startup. The expected file is `assets/audio/1.wav` (PCM or float WAV, any sample rate).
+- **No hands:** improve lighting, keep your hands inside the frame, and check the readout in hand debug mode (`D`).
+- **Pinch not recognised / triggers too easily:** press `D` and watch the pinch ratio; the thresholds are `pinchOn` / `pinchOff` in `src/gestures.h`.
+- **Swipe up not recognised:** start with the open hand low in the view and move it to the top in about half a second. Thresholds are set in `swipeParams` in `src/model_viewer.cpp` (defaults in `src/gestures.h`).
+- **Two-hand tracking costs too much CPU:** `TWGW_MAX_HANDS=1 python python/phone_sender.py`.
+- **Missing audio:** the renderer reports each missing WAV path at startup. The expected files are `assets/audio/1.wav` and `assets/audio/wish_rich.wav` (PCM or float WAV, any sample rate).
 - **Lamp appears sideways:** the GLB's local axis differs from the current default model rotation. The rotation is deliberately centralized in `model_viewer.cpp`; tune the `glm::rotate(... -12 degrees ...)` line after checking the model's actual orientation.
 - **Port already in use:** stop the old sender/renderer with Ctrl+C and close any old app instances before restarting.
 
 ## Next engineering steps after this prototype works
 
-1. Verify phone stream latency and camera orientation on the actual Android device.
-2. Tune snap, cover and wish-dwell thresholds and mission difficulty during live phone testing.
-3. Add depth estimation / hand segmentation so the real hand can occlude the virtual lamp correctly.
-4. Replace the lightweight mission backdrops with complete wish scenes.
-5. Test interaction alignment and audio playback on the target phone and laptop.
+1. Verify phone stream latency, two-hand tracking and camera orientation on the actual Android device.
+2. Tune the snap, pinch, swipe and dwell thresholds and the game difficulty during live phone testing.
+3. Add the audio files and design the third portal's wish.

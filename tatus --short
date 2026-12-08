@@ -1,0 +1,19 @@
+[33mcommit 3c0d5ac0d0646daf9f61f37e0370a7a21adde900[m
+Author:     TheSherbeenyGirl <nouraelsherbeny2@gmail.com>
+AuthorDate: Wed Dec 2 20:50:04 2026 +0200
+Commit:     TheSherbeenyGirl <nouraelsherbeny2@gmail.com>
+CommitDate: Wed Dec 2 20:50:04 2026 +0200
+
+    Snap-lamp-smoke-wish story flow, remove unused files, fix camera lag
+    
+    - Remove committed backups and early prototypes (main.cpp, assimp_test,
+      hand_receiver, hand_sender, hand_tracking, camera_test, shaders/)
+    - New flow: finger snap (mic or camera gesture) shows the lamp on the
+      marker; covering it releases full-screen smoke held for audio 1.wav;
+      wishes are chosen by resting the hand on a box
+    - Run the chessboard search on a background thread (it blocked the
+      sender for 120-160 ms every 3rd frame)
+    - Build Release by default and decode camera/mask images off the
+      render thread
+    
+    [1;31mCo-Authored-By: Claude[m Opus 5.5 <noreply@anthropic.com>

@@ -1,8 +1,8 @@
 """Ubuntu sender for an Android phone camera and The Wish Gone Wrong renderer.
 
 The phone supplies the camera stream through IP Webcam. The default preview
-keeps its normal left-right orientation. This script tracks one hand with
-MediaPipe and detects a printed ArUco marker,
+keeps its normal left-right orientation. This script tracks up to two hands
+with MediaPipe (TWGW_MAX_HANDS, default 2) and detects a printed ArUco marker,
 and sends:
   * JPEG frames          -> C++ renderer, TCP 5006 (clean: no overlays)
   * 21-landmark records  -> C++ renderer, UDP 5005 (H2PK, unchanged)
@@ -38,7 +38,12 @@ JPEG_QUALITY = 82
 MIRROR_PREVIEW = False
 HAND_TRACK_WIDTH = 640
 HAND_TRACK_HEIGHT = 360
-HAND_INFERENCE_HZ = 20.0
+# MediaPipe runs on its own thread, so video frames never wait for it. With
+# two hands enabled MediaPipe also runs palm detection (~13 ms) whenever fewer
+# than two hands are tracked, which is why inference no longer blocks the loop.
+HAND_INFERENCE_HZ = 30.0
+MAX_HANDS = max(1, min(2, int(os.environ.get("TWGW_MAX_HANDS", "2"))))
+SLOT_MEMORY_SECONDS = 0.5   # a slot keeps its hand identity across short dropouts
 
 # ---- ArUco anchor ----------------------------------------------------------
 MARKER_DICT = cv2.aruco.DICT_4X4_50
@@ -75,9 +80,113 @@ MARKER_OBJ_POINTS = np.array(
 )
 
 
-def assign_hand_slots(detections):
-    """Keep the single tracked hand in the fixed interaction slot."""
-    return [detections[0] if detections else None, None]
+class HandSlotAssigner:
+    """Give each tracked hand a stable packet slot (0 or 1).
+
+    MediaPipe's output order can change from frame to frame. Slots are matched
+    to the nearest previous palm position, so a hand keeps its slot while it
+    moves and the renderer's filters and drags never jump between hands. A lone
+    new hand always starts in slot 0.
+    """
+
+    def __init__(self):
+        self.last = [None, None]       # last palm centre (x, y) per slot
+        self.last_seen = [0.0, 0.0]
+
+    @staticmethod
+    def _distance(hand, point):
+        return math.hypot(hand["x"] - point[0], hand["y"] - point[1])
+
+    def assign(self, detections, now):
+        active = [self.last[i] is not None and now - self.last_seen[i] < SLOT_MEMORY_SECONDS
+                  for i in range(2)]
+        slots = [None, None]
+        if len(detections) >= 2:
+            a, b = detections[0], detections[1]
+
+            def cost(hand, slot):
+                return self._distance(hand, self.last[slot]) if active[slot] else 0.25
+
+            if cost(a, 0) + cost(b, 1) <= cost(a, 1) + cost(b, 0):
+                slots = [a, b]
+            else:
+                slots = [b, a]
+        elif len(detections) == 1:
+            hand = detections[0]
+            if active[1] and (not active[0] or
+                              self._distance(hand, self.last[1]) < self._distance(hand, self.last[0])):
+                slots[1] = hand
+            else:
+                slots[0] = hand
+        for i, hand in enumerate(slots):
+            if hand is not None:
+                self.last[i] = (hand["x"], hand["y"])
+                self.last_seen[i] = now
+        return slots
+
+
+class HandInferenceWorker:
+    """Runs MediaPipe Hands on the newest submitted frame on a worker thread."""
+
+    def __init__(self, max_hands: int):
+        self.max_hands = max_hands
+        self.condition = threading.Condition()
+        self.pending = None
+        self.results = None
+        self.result_time = 0.0
+        self.busy = False
+        self.stopped = False
+        self.error = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def submit(self, frame_bgr):
+        with self.condition:
+            self.pending = frame_bgr
+            self.condition.notify()
+
+    def idle(self) -> bool:
+        with self.condition:
+            return not self.busy and self.pending is None
+
+    def latest(self):
+        with self.condition:
+            if self.error is not None:
+                raise RuntimeError("hand tracking stopped") from self.error
+            return self.results
+
+    def _run(self):
+        try:
+            with mp_hands.Hands(
+                static_image_mode=False,
+                max_num_hands=self.max_hands,
+                model_complexity=0,
+                min_detection_confidence=0.60,
+                min_tracking_confidence=0.60,
+            ) as hands:
+                while True:
+                    with self.condition:
+                        self.condition.wait_for(lambda: self.pending is not None or self.stopped)
+                        if self.stopped:
+                            return
+                        frame, self.pending = self.pending, None
+                        self.busy = True
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    results = hands.process(rgb)
+                    with self.condition:
+                        self.results = results
+                        self.result_time = time.monotonic()
+                        self.busy = False
+        except Exception as error:  # surfaced to the main loop by latest()
+            with self.condition:
+                self.error = error
+                self.busy = False
+
+    def stop(self):
+        with self.condition:
+            self.stopped = True
+            self.condition.notify_all()
+        self.thread.join(timeout=3.0)
 
 
 def dist2d(a, b, aspect: float) -> float:
@@ -518,8 +627,10 @@ def main() -> None:
     smoothed_hand_depths = [None, None]
     last_depth_seen = [0.0, 0.0]
     last_diagnostic_time = 0.0
-    last_hand_inference_time = 0.0
-    hand_results = None
+    last_hand_submit_time = 0.0
+    slot_assigner = HandSlotAssigner()
+    hand_worker = HandInferenceWorker(MAX_HANDS)
+    print(f"Tracking up to {MAX_HANDS} hand(s) (TWGW_MAX_HANDS).")
     empty_labels = np.zeros((FRAME_HEIGHT, FRAME_WIDTH), dtype=np.uint8)
     empty_mask_ok, empty_mask_encoded = cv2.imencode(
         ".png", empty_labels, [cv2.IMWRITE_PNG_COMPRESSION, 1]
@@ -529,324 +640,317 @@ def main() -> None:
     empty_mask_bytes = empty_mask_encoded.tobytes()
 
     try:
-        with mp_hands.Hands(
-            static_image_mode=False,
-            max_num_hands=1,
-            model_complexity=0,
-            min_detection_confidence=0.60,
-            min_tracking_confidence=0.60,
-        ) as hands:
-            while True:
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    if cap.stalled():
-                        print("[network] phone stream stopped; rediscovering Android camera",
-                              flush=True)
-                        cap.release()
-                        cap, phone_stream_url = open_phone_stream()
-                    else:
-                        time.sleep(0.02)
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                if cap.stalled():
+                    print("[network] phone stream stopped; rediscovering Android camera",
+                          flush=True)
+                    cap.release()
+                    cap, phone_stream_url = open_phone_stream()
+                else:
+                    time.sleep(0.02)
+                continue
+
+            frame = cv2.resize(
+                frame, (FRAME_WIDTH, FRAME_HEIGHT), interpolation=cv2.INTER_AREA
+            )
+            if undistort_maps is not None:
+                frame = cv2.remap(frame, undistort_maps[0], undistort_maps[1],
+                                  cv2.INTER_LINEAR)
+
+            now = time.monotonic()
+            # ArUco detection stays full-rate on this thread.
+            marker_pose_raw = estimate_marker_pose(frame, detector, K)
+            want_board = (
+                (marker_pose_raw is not None and board_to_marker is None) or
+                (marker_pose_raw is None and board_to_marker is not None)
+            )
+            board_pose_raw = None
+            board_corners = None
+            linked_marker_pose = None   # marker pose from the board result's frame
+            if board_job is not None and board_job[0].done():
+                future, job_marker_pose, job_time = board_job
+                board_job = None
+                result_pose, board_pattern, result_corners = future.result()
+                if result_pose is not None:
+                    board_misses = 0
+                    board_pose_raw, board_corners = result_pose, result_corners
+                    last_board_pose, last_board_corners = result_pose, result_corners
+                    last_board_pose_time = job_time
+                    linked_marker_pose = job_marker_pose
+                else:
+                    board_misses += 1
+                    next_board_try = now + min(1.0, 0.1 * board_misses)
+            if want_board and board_job is None and now >= next_board_try:
+                board_job = (board_executor.submit(
+                    estimate_chessboard_pose, frame.copy(), K, board_pattern,
+                    previous_board_transform), marker_pose_raw, now)
+            if (board_pose_raw is None and board_to_marker is not None and
+                    marker_pose_raw is None and last_board_pose is not None and
+                    now - last_board_pose_time < 0.25):
+                board_pose_raw = last_board_pose
+                board_corners = last_board_corners
+            board_transform = None
+            if board_pose_raw is not None:
+                board_transform = _transform(*board_pose_raw)
+                previous_board_transform = board_transform
+
+            # Learn the board->marker link only from a board pose and a
+            # marker pose that came from the same camera frame.
+            if linked_marker_pose is not None and board_transform is not None:
+                candidate = np.linalg.inv(board_transform) @ _transform(
+                    linked_marker_pose[0], linked_marker_pose[1]
+                )
+                board_to_marker = update_board_marker_transform(
+                    board_to_marker, candidate
+                )
+
+            if marker_pose_raw is not None:
+                pose = marker_pose_raw
+                pose_source = 1  # directly detected ArUco
+                last_marker_pose = pose
+                last_marker_time = now
+            elif board_transform is not None and board_to_marker is not None:
+                camera_marker = board_transform @ board_to_marker
+                pose = _pose_from_transform(camera_marker)
+                pose_source = 2  # pose propagated from the fixed chessboard
+                last_marker_pose = pose
+                last_marker_time = now
+            elif last_marker_pose is not None and now - last_marker_time < POSE_HOLD_SECONDS:
+                pose = last_marker_pose
+                pose_source = 3  # short hold while either reference reacquires
+            else:
+                pose = None
+                pose_source = 0
+
+            if MIRROR_PREVIEW:
+                frame = cv2.flip(frame, 1)
+                if pose is not None:
+                    mirrored_R, mirrored_t = mirror_pose(pose[0], pose[1])
+                    pose = (mirrored_R, mirrored_t, pose[2] if len(pose) > 2 else None)
+            clean_frame = frame.copy()   # what the renderer receives (no overlays)
+
+            height, width = frame.shape[:2]
+            # MediaPipe only needs normalized landmarks. It runs on a smaller
+            # copy on its own thread; this loop never waits for it, so video
+            # and networking stay full-rate. The newest result is reused.
+            if (now - last_hand_submit_time >= 1.0 / HAND_INFERENCE_HZ and
+                    hand_worker.idle()):
+                hand_worker.submit(cv2.resize(
+                    frame, (HAND_TRACK_WIDTH, HAND_TRACK_HEIGHT),
+                    interpolation=cv2.INTER_AREA,
+                ))
+                last_hand_submit_time = now
+            results = hand_worker.latest()
+            detected = []
+
+            if results is not None and results.multi_hand_landmarks:
+                world_hands = results.multi_hand_world_landmarks or []
+                for hand_index, hand_landmarks in enumerate(results.multi_hand_landmarks):
+                    lm = hand_landmarks.landmark
+                    palm_ids = (0, 5, 9, 13, 17)
+                    cx = sum(lm[i].x for i in palm_ids) / len(palm_ids)
+                    cy = sum(lm[i].y for i in palm_ids) / len(palm_ids)
+                    aspect = width / height
+                    palm_width = max(dist2d(lm[5], lm[17], aspect), 1e-4)
+                    hand_score = 0.0
+                    if results.multi_handedness and hand_index < len(results.multi_handedness):
+                        classifications = results.multi_handedness[hand_index].classification
+                        if classifications:
+                            hand_score = float(classifications[0].score)
+                    if hand_score < 0.55:
+                        continue
+                    detected.append({
+                        "x": float(cx),
+                        "y": float(cy),
+                        "landmarks": lm,
+                        "confidence": hand_score,
+                        "world_landmarks": (world_hands[hand_index].landmark
+                            if hand_index < len(world_hands) else None),
+                    })
+
+            # Stable slots prevent identity changes during quick motion.
+            slot_hands = slot_assigner.assign(detected, now)
+            records = []
+            for slot_index in range(2):
+                hand = slot_hands[slot_index]
+                if hand is None:
+                    records.append(encode_hand(False))
                     continue
 
-                frame = cv2.resize(
-                    frame, (FRAME_WIDTH, FRAME_HEIGHT), interpolation=cv2.INTER_AREA
+                records.append(encode_hand(
+                    True, hand["landmarks"], hand["confidence"]
+                ))
+                landmark_list = landmark_pb2.NormalizedLandmarkList()
+                landmark_list.landmark.extend(hand["landmarks"])
+
+                mp_draw.draw_landmarks(
+                   frame,
+                   landmark_list,
+                   mp_hands.HAND_CONNECTIONS
                 )
-                if undistort_maps is not None:
-                    frame = cv2.remap(frame, undistort_maps[0], undistort_maps[1],
-                                      cv2.INTER_LINEAR)
-
-                now = time.monotonic()
-                # ArUco detection stays full-rate on this thread.
-                marker_pose_raw = estimate_marker_pose(frame, detector, K)
-                want_board = (
-                    (marker_pose_raw is not None and board_to_marker is None) or
-                    (marker_pose_raw is None and board_to_marker is not None)
+                cursor = (int(hand["x"] * width), int(hand["y"] * height))
+                cursor_color = (40, 245, 100)
+                cv2.circle(frame, cursor, 14, cursor_color, 2, cv2.LINE_AA)
+                cv2.drawMarker(frame, cursor, cursor_color, cv2.MARKER_CROSS,
+                               24, 2, cv2.LINE_AA)
+                cv2.putText(
+                    frame, f"INDEX {hand['confidence']:.2f}",
+                    (cursor[0] + 16, cursor[1] - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, cursor_color, 2,
                 )
-                board_pose_raw = None
-                board_corners = None
-                linked_marker_pose = None   # marker pose from the board result's frame
-                if board_job is not None and board_job[0].done():
-                    future, job_marker_pose, job_time = board_job
-                    board_job = None
-                    result_pose, board_pattern, result_corners = future.result()
-                    if result_pose is not None:
-                        board_misses = 0
-                        board_pose_raw, board_corners = result_pose, result_corners
-                        last_board_pose, last_board_corners = result_pose, result_corners
-                        last_board_pose_time = job_time
-                        linked_marker_pose = job_marker_pose
-                    else:
-                        board_misses += 1
-                        next_board_try = now + min(1.0, 0.1 * board_misses)
-                if want_board and board_job is None and now >= next_board_try:
-                    board_job = (board_executor.submit(
-                        estimate_chessboard_pose, frame.copy(), K, board_pattern,
-                        previous_board_transform), marker_pose_raw, now)
-                if (board_pose_raw is None and board_to_marker is not None and
-                        marker_pose_raw is None and last_board_pose is not None and
-                        now - last_board_pose_time < 0.25):
-                    board_pose_raw = last_board_pose
-                    board_corners = last_board_corners
-                board_transform = None
-                if board_pose_raw is not None:
-                    board_transform = _transform(*board_pose_raw)
-                    previous_board_transform = board_transform
 
-                # Learn the board->marker link only from a board pose and a
-                # marker pose that came from the same camera frame.
-                if linked_marker_pose is not None and board_transform is not None:
-                    candidate = np.linalg.inv(board_transform) @ _transform(
-                        linked_marker_pose[0], linked_marker_pose[1]
-                    )
-                    board_to_marker = update_board_marker_transform(
-                        board_to_marker, candidate
-                    )
-
-                if marker_pose_raw is not None:
-                    pose = marker_pose_raw
-                    pose_source = 1  # directly detected ArUco
-                    last_marker_pose = pose
-                    last_marker_time = now
-                elif board_transform is not None and board_to_marker is not None:
-                    camera_marker = board_transform @ board_to_marker
-                    pose = _pose_from_transform(camera_marker)
-                    pose_source = 2  # pose propagated from the fixed chessboard
-                    last_marker_pose = pose
-                    last_marker_time = now
-                elif last_marker_pose is not None and now - last_marker_time < POSE_HOLD_SECONDS:
-                    pose = last_marker_pose
-                    pose_source = 3  # short hold while either reference reacquires
-                else:
-                    pose = None
-                    pose_source = 0
-
-                if MIRROR_PREVIEW:
-                    frame = cv2.flip(frame, 1)
-                    if pose is not None:
-                        mirrored_R, mirrored_t = mirror_pose(pose[0], pose[1])
-                        pose = (mirrored_R, mirrored_t, pose[2] if len(pose) > 2 else None)
-                clean_frame = frame.copy()   # what the renderer receives (no overlays)
-
-                height, width = frame.shape[:2]
-                # MediaPipe only needs normalized landmarks. Limit inference to
-                # 20 Hz on a smaller copy while video and networking stay full-rate.
-                if (hand_results is None or
-                        now - last_hand_inference_time >= 1.0 / HAND_INFERENCE_HZ):
-                    tracking_frame = cv2.resize(
-                        frame, (HAND_TRACK_WIDTH, HAND_TRACK_HEIGHT),
-                        interpolation=cv2.INTER_AREA,
-                    )
-                    rgb_frame = cv2.cvtColor(tracking_frame, cv2.COLOR_BGR2RGB)
-                    hand_results = hands.process(rgb_frame)
-                    last_hand_inference_time = now
-                results = hand_results
-                detected = []
-
-                if results.multi_hand_landmarks:
-                    world_hands = results.multi_hand_world_landmarks or []
-                    for hand_index, hand_landmarks in enumerate(results.multi_hand_landmarks):
-                        lm = hand_landmarks.landmark
-                        palm_ids = (0, 5, 9, 13, 17)
-                        cx = sum(lm[i].x for i in palm_ids) / len(palm_ids)
-                        cy = sum(lm[i].y for i in palm_ids) / len(palm_ids)
-                        aspect = width / height
-                        palm_width = max(dist2d(lm[5], lm[17], aspect), 1e-4)
-                        hand_score = 0.0
-                        if results.multi_handedness and hand_index < len(results.multi_handedness):
-                            classifications = results.multi_handedness[hand_index].classification
-                            if classifications:
-                                hand_score = float(classifications[0].score)
-                        if hand_score < 0.55:
-                            continue
-                        detected.append({
-                            "x": float(cx),
-                            "y": float(cy),
-                            "landmarks": lm,
-                            "confidence": hand_score,
-                            "world_landmarks": (world_hands[hand_index].landmark
-                                if hand_index < len(world_hands) else None),
-                        })
-
-                # One hand and one fixed slot prevent identity changes during quick motion.
-                slot_hands = assign_hand_slots(detected)
-                records = []
-                for slot_index in range(2):
-                    hand = slot_hands[slot_index]
-                    if hand is None:
-                        records.append(encode_hand(False))
-                        continue
-
-                    records.append(encode_hand(
-                        True, hand["landmarks"], hand["confidence"]
-                    ))
-                    landmark_list = landmark_pb2.NormalizedLandmarkList()
-                    landmark_list.landmark.extend(hand["landmarks"])
-
-                    mp_draw.draw_landmarks(
-                       frame,
-                       landmark_list,
-                       mp_hands.HAND_CONNECTIONS
-                    )
-                    cursor = (int(hand["x"] * width), int(hand["y"] * height))
-                    cursor_color = (40, 245, 100)
-                    cv2.circle(frame, cursor, 14, cursor_color, 2, cv2.LINE_AA)
-                    cv2.drawMarker(frame, cursor, cursor_color, cv2.MARKER_CROSS,
-                                   24, 2, cv2.LINE_AA)
-                    cv2.putText(
-                        frame, f"INDEX {hand['confidence']:.2f}",
-                        (cursor[0] + 16, cursor[1] - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, cursor_color, 2,
-                    )
-
-                # Build a stable hand-only silhouette directly from MediaPipe's
-                # 21 landmarks. This avoids selfie segmentation flicker and the
-                # latency of an extra full-frame segmentation model.
-                labels = np.zeros((height, width), dtype=np.uint8)
-                depths = [10.0, 10.0]
-                for slot_index, hand in enumerate(slot_hands):
-                    if hand is None:
-                        if now - last_depth_seen[slot_index] > 0.7:
-                            depth_histories[slot_index].clear()
-                            smoothed_hand_depths[slot_index] = None
-                        continue
-                    support = make_hand_support(hand["landmarks"], width, height)
+            # Build a stable hand-only silhouette directly from MediaPipe's
+            # 21 landmarks. This avoids selfie segmentation flicker and the
+            # latency of an extra full-frame segmentation model.
+            labels = np.zeros((height, width), dtype=np.uint8)
+            depths = [10.0, 10.0]
+            for slot_index, hand in enumerate(slot_hands):
+                if hand is None:
                     if now - last_depth_seen[slot_index] > 0.7:
                         depth_histories[slot_index].clear()
                         smoothed_hand_depths[slot_index] = None
-                    raw_depth = estimate_hand_depth(hand["landmarks"], K, width, height,
-                                                    hand["world_landmarks"])
-                    depth_histories[slot_index].append(raw_depth)
-                    robust_depth = float(np.median(depth_histories[slot_index]))
-                    old_depth = smoothed_hand_depths[slot_index]
-                    if old_depth is None:
-                        depth = robust_depth
-                    else:
-                        jump_limited = old_depth + float(np.clip(robust_depth-old_depth,
-                                                                 -0.06, 0.06))
-                        depth = old_depth + 0.28 * (jump_limited-old_depth)
-                    smoothed_hand_depths[slot_index] = depth
-                    last_depth_seen[slot_index] = now
-                    depths[slot_index] = depth
-                    pixels = support > 0
-                    if slot_index == 0:
-                        labels[pixels] = 127
-                    else:
-                        # At overlapping pixels use the nearer hand's depth.
-                        nearer = depth < depths[0]
-                        labels[pixels & ((labels == 0) | nearer)] = 254
-                if any(hand is not None for hand in slot_hands):
-                    ok_mask, encoded_mask = cv2.imencode(
-                        ".png", labels, [cv2.IMWRITE_PNG_COMPRESSION, 1]
-                    )
-                    mask_bytes = encoded_mask.tobytes() if ok_mask else b""
+                    continue
+                support = make_hand_support(hand["landmarks"], width, height)
+                if now - last_depth_seen[slot_index] > 0.7:
+                    depth_histories[slot_index].clear()
+                    smoothed_hand_depths[slot_index] = None
+                raw_depth = estimate_hand_depth(hand["landmarks"], K, width, height,
+                                                hand["world_landmarks"])
+                depth_histories[slot_index].append(raw_depth)
+                robust_depth = float(np.median(depth_histories[slot_index]))
+                old_depth = smoothed_hand_depths[slot_index]
+                if old_depth is None:
+                    depth = robust_depth
                 else:
-                    ok_mask, mask_bytes = True, empty_mask_bytes
-                if ok_mask:
-                    occ_header = struct.pack(
-                        OCCLUSION_HEADER_FORMAT, b"HOCC", sequence,
-                        width, height, depths[0], depths[1], len(mask_bytes)
-                    )
-                    occ_packet = occ_header + mask_bytes
-                    try:
-                        occlusion_sock.sendall(struct.pack("!I", len(occ_packet)) + occ_packet)
-                    except OSError as error:
-                        print(f"[network] occlusion stream dropped ({error}); reconnecting",
-                              flush=True)
-                        reconnect_renderer()
-
-                # Local preview diagnostics: tint the exact hand mask sent to C++.
-                active_mask = labels > 0
-                if np.any(active_mask):
-                    tint = np.zeros_like(frame)
-                    tint[labels == 127] = (255, 80, 20)
-                    tint[labels == 254] = (30, 220, 255)
-                    frame[active_mask] = cv2.addWeighted(
-                        frame[active_mask], 0.45, tint[active_mask], 0.55, 0
-                    )
-                mask_pixels = int(np.count_nonzero(active_mask))
-                depth_text = " ".join(f"{depths[i]:.2f}m" for i, hand in enumerate(slot_hands)
-                                       if hand is not None)
-                if now - last_diagnostic_time >= 1.0:
-                    print("[tracking]", pose_source, "hands", len(detected), "mask", mask_pixels, "depth", depth_text, flush=True)
-                    last_diagnostic_time = now
-                cv2.putText(frame, f"HAND MASK {mask_pixels}px  DEPTH {depth_text or '--'}",
-                            (18, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-
-                # Fixed-size packet: 8-byte header + 2 * (4-byte flags + 252-byte landmarks).
-                packet = struct.pack(HEADER_FORMAT, MAGIC, sequence) + b"".join(records)
+                    jump_limited = old_depth + float(np.clip(robust_depth-old_depth,
+                                                             -0.06, 0.06))
+                    depth = old_depth + 0.28 * (jump_limited-old_depth)
+                smoothed_hand_depths[slot_index] = depth
+                last_depth_seen[slot_index] = now
+                depths[slot_index] = depth
+                pixels = support > 0
+                if slot_index == 0:
+                    labels[pixels] = 127
+                else:
+                    # At overlapping pixels use the nearer hand's depth.
+                    nearer = depth < depths[0]
+                    labels[pixels & ((labels == 0) | nearer)] = 254
+            if any(hand is not None for hand in slot_hands):
+                ok_mask, encoded_mask = cv2.imencode(
+                    ".png", labels, [cv2.IMWRITE_PNG_COMPRESSION, 1]
+                )
+                mask_bytes = encoded_mask.tobytes() if ok_mask else b""
+            else:
+                ok_mask, mask_bytes = True, empty_mask_bytes
+            if ok_mask:
+                occ_header = struct.pack(
+                    OCCLUSION_HEADER_FORMAT, b"HOCC", sequence,
+                    width, height, depths[0], depths[1], len(mask_bytes)
+                )
+                occ_packet = occ_header + mask_bytes
                 try:
-                    hand_sock.sendto(packet, (renderer_host, hands_port))
-                    hand_sock.sendto(
-                        encode_ar(sequence, pose, K, MIRROR_PREVIEW, pose_source),
-                        (renderer_host, marker_port),
-                    )
+                    occlusion_sock.sendall(struct.pack("!I", len(occ_packet)) + occ_packet)
                 except OSError as error:
-                    print(f"[network] hand packet send failed ({error}); rediscovering laptop",
+                    print(f"[network] occlusion stream dropped ({error}); reconnecting",
                           flush=True)
                     reconnect_renderer()
 
-                ok, encoded = cv2.imencode(
-                    ".jpg", clean_frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
+            # Local preview diagnostics: tint the exact hand mask sent to C++.
+            active_mask = labels > 0
+            if np.any(active_mask):
+                tint = np.zeros_like(frame)
+                tint[labels == 127] = (255, 80, 20)
+                tint[labels == 254] = (30, 220, 255)
+                frame[active_mask] = cv2.addWeighted(
+                    frame[active_mask], 0.45, tint[active_mask], 0.55, 0
                 )
-                if ok:
-                    payload = encoded.tobytes()
-                    try:
-                        camera_sock.sendall(struct.pack("!I", len(payload)) + payload)
-                    except OSError as error:
-                        print(f"[network] camera stream dropped ({error}); reconnecting",
-                              flush=True)
-                        reconnect_renderer()
+            mask_pixels = int(np.count_nonzero(active_mask))
+            depth_text = " ".join(f"{depths[i]:.2f}m" for i, hand in enumerate(slot_hands)
+                                   if hand is not None)
+            if now - last_diagnostic_time >= 1.0:
+                print("[tracking]", pose_source, "hands", len(detected), "mask", mask_pixels, "depth", depth_text, flush=True)
+                last_diagnostic_time = now
+            cv2.putText(frame, f"HAND MASK {mask_pixels}px  DEPTH {depth_text or '--'}",
+                        (18, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
-                # Preview-only overlays.
-                if pose_source == 1:
-                    K_view = K.copy()
-                    if MIRROR_PREVIEW:
-                        K_view[0, 2] = FRAME_WIDTH - K[0, 2]
-                    rvec, _ = cv2.Rodrigues(pose[0])
-                    cv2.drawFrameAxes(frame, K_view, np.zeros(5), rvec,
-                                      pose[1].reshape(3, 1), MARKER_SIZE_M * 0.7)
-                    status = (f"MARKER + BOARD LINKED  {np.linalg.norm(pose[1]) * 100:.0f} cm"
-                              if board_to_marker is not None else
-                              f"MARKER TRACKED — show board too  {np.linalg.norm(pose[1]) * 100:.0f} cm")
-                    color = (40, 240, 90)
-                elif pose_source == 2:
-                    status = "BOARD TRACKING — ArUco hidden"
-                    color = (0, 220, 255)
-                elif pose_source == 3:
-                    status = "POSE HOLD — waiting for marker/board"
-                    color = (0, 160, 255)
-                elif board_pose_raw is not None and board_to_marker is None:
-                    status = "BOARD FOUND — show board + marker together once"
-                    color = (255, 220, 0)
-                else:
-                    status = "MARKER NOT FOUND"
-                    color = (60, 60, 255)
-                if board_pose_raw is not None and board_corners is not None:
-                    board_view_corners = board_corners.copy()
-                    if MIRROR_PREVIEW:
-                        board_view_corners[:, 0] = FRAME_WIDTH - board_view_corners[:, 0]
-                    cv2.drawChessboardCorners(frame, board_pattern,
-                        board_view_corners.reshape(-1, 1, 2).astype(np.float32), True)
-                cv2.putText(frame, status, (18, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
-                cv2.putText(
-                    frame,
-                    f"PHONE: CONNECTED  |  LAPTOP: {renderer_host}  |  Q: quit" +
-                    ("" if calibrated else f"  |  [ ] HFOV {hfov:.0f} (uncalibrated)"),
-                    (18, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2,
+            # Fixed-size packet: 8-byte header + 2 * (4-byte flags + 252-byte landmarks).
+            packet = struct.pack(HEADER_FORMAT, MAGIC, sequence) + b"".join(records)
+            try:
+                hand_sock.sendto(packet, (renderer_host, hands_port))
+                hand_sock.sendto(
+                    encode_ar(sequence, pose, K, MIRROR_PREVIEW, pose_source),
+                    (renderer_host, marker_port),
                 )
-                cv2.imshow("The Wish Gone Wrong - Phone Camera / Hands / Marker", frame)
-                sequence = (sequence + 1) & 0xFFFFFFFF
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
-                    break
-                if not calibrated and key in (ord("["), ord("]")):
-                    hfov = float(np.clip(hfov + (1 if key == ord("]") else -1), 40, 100))
-                    K = guess_camera_matrix(hfov)
+            except OSError as error:
+                print(f"[network] hand packet send failed ({error}); rediscovering laptop",
+                      flush=True)
+                reconnect_renderer()
+
+            ok, encoded = cv2.imencode(
+                ".jpg", clean_frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
+            )
+            if ok:
+                payload = encoded.tobytes()
+                try:
+                    camera_sock.sendall(struct.pack("!I", len(payload)) + payload)
+                except OSError as error:
+                    print(f"[network] camera stream dropped ({error}); reconnecting",
+                          flush=True)
+                    reconnect_renderer()
+
+            # Preview-only overlays.
+            if pose_source == 1:
+                K_view = K.copy()
+                if MIRROR_PREVIEW:
+                    K_view[0, 2] = FRAME_WIDTH - K[0, 2]
+                rvec, _ = cv2.Rodrigues(pose[0])
+                cv2.drawFrameAxes(frame, K_view, np.zeros(5), rvec,
+                                  pose[1].reshape(3, 1), MARKER_SIZE_M * 0.7)
+                status = (f"MARKER + BOARD LINKED  {np.linalg.norm(pose[1]) * 100:.0f} cm"
+                          if board_to_marker is not None else
+                          f"MARKER TRACKED — show board too  {np.linalg.norm(pose[1]) * 100:.0f} cm")
+                color = (40, 240, 90)
+            elif pose_source == 2:
+                status = "BOARD TRACKING — ArUco hidden"
+                color = (0, 220, 255)
+            elif pose_source == 3:
+                status = "POSE HOLD — waiting for marker/board"
+                color = (0, 160, 255)
+            elif board_pose_raw is not None and board_to_marker is None:
+                status = "BOARD FOUND — show board + marker together once"
+                color = (255, 220, 0)
+            else:
+                status = "MARKER NOT FOUND"
+                color = (60, 60, 255)
+            if board_pose_raw is not None and board_corners is not None:
+                board_view_corners = board_corners.copy()
+                if MIRROR_PREVIEW:
+                    board_view_corners[:, 0] = FRAME_WIDTH - board_view_corners[:, 0]
+                cv2.drawChessboardCorners(frame, board_pattern,
+                    board_view_corners.reshape(-1, 1, 2).astype(np.float32), True)
+            cv2.putText(frame, status, (18, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
+            cv2.putText(
+                frame,
+                f"PHONE: CONNECTED  |  LAPTOP: {renderer_host}  |  Q: quit" +
+                ("" if calibrated else f"  |  [ ] HFOV {hfov:.0f} (uncalibrated)"),
+                (18, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2,
+            )
+            cv2.imshow("The Wish Gone Wrong - Phone Camera / Hands / Marker", frame)
+            sequence = (sequence + 1) & 0xFFFFFFFF
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                break
+            if not calibrated and key in (ord("["), ord("]")):
+                hfov = float(np.clip(hfov + (1 if key == ord("]") else -1), 40, 100))
+                K = guess_camera_matrix(hfov)
 
     except KeyboardInterrupt:
         pass
     finally:
         board_executor.shutdown(wait=False, cancel_futures=True)
+        hand_worker.stop()
         cap.release()
         hand_sock.close()
         camera_sock.close()
