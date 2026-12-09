@@ -1,5 +1,6 @@
 // AudioManager tests: missing files, loading and resampling, cooldowns,
-// idempotent music, and the protected ending song. Needs no window; the
+// idempotent music, the protected ending song, music offsets, streaming,
+// the exclusive portal-clip channel, resume, pause and seek. Needs no window; the
 // protection checks need an audio output and are skipped without one.
 #include "audio.h"
 
@@ -68,7 +69,7 @@ int main() {
     }
     std::cout << "Loading, resampling, old names:\n";
     writeWav(root / "some" / "snap.wav", 0.5f, 22050, 1);            // mono 22.05 kHz
-    writeWav(root / "some" / "1.wav", 0.4f, 48000, 2);               // old name for narrator_summon
+    writeWav(root / "some" / "swipeup.wav", 0.4f, 48000, 2);         // other accepted name for swipe_home
     writeWav(root / "some" / "MUSIC_RICH.WAV", 2.0f, 44100, 2);      // upper case
     writeWav(root / "some" / "music_portal_world.wav", 2.0f, 44100, 2);
     writeWav(root / "some" / "music_ending.wav", 1.2f, 44100, 2);    // short "song" for the test
@@ -77,7 +78,7 @@ int main() {
     a.init((root / "some").string());
     check(a.has(Cue::Snap), "snap.wav loaded");
     check(std::abs(a.duration(Cue::Snap) - 0.5f) < 0.01f, "22.05 kHz mono resampled: duration kept (0.5 s)");
-    check(a.has(Cue::NarratorSummon), "old name 1.wav is used for narrator_summon");
+    check(a.has(Cue::SwipeHome), "the other name swipeup.wav is used for swipe_home");
     check(a.has(Cue::MusicRich), "file names are case-insensitive");
     check(!a.has(Cue::RichCoin), "an unreadable file is reported and skipped");
 
@@ -111,6 +112,74 @@ int main() {
         std::cout << "  skip  no audio output: protection checks skipped\n";
     }
     a.shutdown();
+
+    std::cout << "Offsets, streaming and the portal-clip channel:\n";
+    {
+        fs::create_directories(root / "clips");
+        writeWav(root / "clips" / "music_portal_world.wav", 16.0f, 44100, 2);   // long enough for a 10 s offset
+        writeWav(root / "clips" / "music_rich.wav", 6.0f, 22050, 1);            // too short: plays from 0 s
+        writeWav(root / "clips" / "richguy.wav", 0.6f, 44100, 2);               // portal clip for RICH RICH
+        writeWav(root / "clips" / "soma.wav", 3.0f, 44100, 2);                  // portal clip for CUTIE PATPOTI
+        writeWav(root / "clips" / "portal_hover.wav", 0.3f, 44100, 2);
+        { std::ofstream m(root / "clips" / "shehata.m4a"); m << "not converted"; }   // reported, not ignored
+        AudioManager c;
+        c.init((root / "clips").string());
+        check(std::abs(c.duration(Cue::MusicPortalWorld) - 16.0f) < 0.01f, "streamed WAV music reports its length");
+        check(c.has(Cue::PortalClipRich) && c.has(Cue::PortalClipCutie), "portal clips found by their own names");
+        check(!c.has(Cue::PortalClipLeh), "an unconverted .m4a is not loaded (and is reported)");
+        check(portalClip(0) == Cue::PortalClipRich && portalClip(7) == Cue::PortalClipLeh && portalClip(8) == Cue::None,
+              "portalClip() follows the portal order");
+        check(cueInfo(Cue::MusicEnding).startAt == 10.0f && cueInfo(Cue::PortalClipRich).startAt == 0.0f,
+              "music skips 10 s, portal clips start at 0 s");
+        wait(c, 0.2f);
+        if (c.available()) {
+            const uint32_t t1 = c.playExclusive(Cue::PortalClipRich);
+            wait(c, 0.25f);
+            check(t1 != 0 && c.exclusiveElapsed(t1) > 0.05f && !c.exclusiveFinished(t1), "a portal clip plays and reports progress");
+            wait(c, 0.7f);
+            check(c.exclusiveFinished(t1), "a clip that plays to its end reports finished");
+            const uint32_t t2 = c.playExclusive(Cue::PortalClipCutie);
+            wait(c, 0.3f);
+            c.stopExclusive(0.05f);
+            wait(c, 3.0f);
+            check(!c.exclusiveFinished(t2), "a stopped clip never reports finished (the hand left)");
+            const uint32_t t3 = c.playExclusive(Cue::PortalClipCutie);
+            wait(c, 0.2f);
+            const uint32_t t4 = c.playExclusive(Cue::PortalClipRich);   // another portal: replaces it
+            wait(c, 0.9f);
+            check(!c.exclusiveFinished(t3) && c.exclusiveFinished(t4), "a new portal clip replaces the previous one");
+            check(c.play(Cue::PortalHover, 1.0f, 1.5f), "a pitched one-shot plays");
+
+            c.setMusic(Cue::MusicPortalWorld, 0.0f);
+            wait(c, 0.5f);
+            const float first = c.musicPosition();
+            check(first >= 10.0f && first < 11.5f, "music starts at its 10 s offset (at " + std::to_string(first) + " s)");
+            c.setMusic(Cue::MusicRich, 0.1f);   // too short for its offset: still plays, from 0 s
+            wait(c, 0.4f);
+            const float rich = c.musicPosition();
+            check(rich >= 0.0f && rich < 1.0f, "a track too short for its offset plays from 0 s (at " + std::to_string(rich) + " s)");
+            c.setMusic(Cue::MusicPortalWorld, 0.0f);   // resumes where it faded out
+            wait(c, 0.2f);
+            const float resumed = c.musicPosition();
+            check(resumed > first, "the portal-world music resumes instead of restarting (at " + std::to_string(resumed) + " s)");
+            c.pauseMusic(true);
+            wait(c, 0.1f);
+            const float pausedAt = c.musicPosition();
+            wait(c, 0.4f);
+            check(std::abs(c.musicPosition() - pausedAt) < 0.02f, "paused music holds its place");
+            c.pauseMusic(false);
+            c.seekMusic(12.0f);
+            wait(c, 0.2f);
+            const float sought = c.musicPosition();
+            check(sought >= 12.0f && sought < 12.5f, "seeking moves the music (to " + std::to_string(sought) + " s)");
+            check(c.musicStarts(Cue::MusicPortalWorld) == 2 && c.musicStarts(Cue::MusicRich) == 1,
+                  "music, pause, seek and resume run without restarting anything twice");
+        } else {
+            check(c.playExclusive(Cue::PortalClipRich) == 0, "without audio output a portal clip returns no token");
+            std::cout << "  skip  no audio output: playback checks skipped\n";
+        }
+        c.shutdown();
+    }
 
     std::cout << "Manifest:\n";
     const fs::path manifest = root / "AUDIO_MANIFEST.md";

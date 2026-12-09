@@ -6,12 +6,19 @@ The project turns the movie's magical and humorous atmosphere into a collection 
 
 ---
 
+## 🎬 Gameplay Video
+
+<!-- Put the video link between the parentheses below, e.g. (https://youtu.be/...) -->
+[▶ Watch the gameplay video]()
+
+---
+
 ## 🎮 The Experience
 
 1. **Snap** your fingers: magical smoke swirls up and the lamp materialises inside it.
 2. **Touch the lamp** to wake it: it glows, trembles and releases a golden energy pulse.
 3. **Eight portals** fly out of the lamp. Rest your hand inside one to choose it.
-4. A short **cinematic** introduces the wish (title, caption, instruction and a narrator line).
+4. A short **cinematic** introduces the wish (title, caption and instruction).
 5. The portal swallows the view and the **mini-game** begins.
 6. **Swipe up** to return to the portals.
 
@@ -26,9 +33,11 @@ The project turns the movie's magical and humorous atmosphere into a collection 
 | **TOXIC MASCULINITY** | El Kabeer Awy, toxic green | ⏳ Coming soon |
 | **G&D** | H. Dabour, neon vinyl | ⏳ Coming soon |
 | **INDIAN BRODER** | Saffron and teal mandala | ⏳ Coming soon |
-| **LEH?** | Football | ⏳ Coming soon |
+| **LEH?** | Hasan Shehata | ⏳ Coming soon |
 
 Each portal has its own shader, particles, glowing frame, title, hover response and selection effect. Locked and coming-soon portals react to your hand but never start a game. Completed portals get a gold badge.
+
+Each portal also has its own film clip. Rest a hand on a portal: a soft chime answers at once and the clip starts. A locked or coming-soon portal plays it while your hand stays and stops when you leave. An open portal fills its ring with the clip and opens when the clip ends; leave earlier and it stops and cancels. **ENTER** while a hand is on an open portal enters it immediately and skips the clip.
 
 ### The mini-games
 
@@ -54,7 +63,8 @@ Each portal has its own shader, particles, glowing frame, title, hover response 
 | MediaPipe | Two-hand landmark detection |
 | Android phone (IP Webcam) | Camera, streamed over Wi-Fi / USB tethering |
 | TCP / UDP networking | Camera frames, hand landmarks, marker pose, hand masks |
-| ALSA + stb_vorbis | Audio playback (WAV and Ogg Vorbis) and snap detection |
+| ALSA + stb_vorbis | Audio playback (WAV and Ogg Vorbis, music streamed) and snap detection |
+| ffmpeg (build time only) | Converts M4A / MP3 / FLAC to Ogg next to the original (`tools/convert_audio.sh`) |
 | CMake / CTest | Build system and tests |
 
 ---
@@ -65,7 +75,7 @@ Each portal has its own shader, particles, glowing frame, title, hover response 
 TheWishGoneWrong/
 │
 ├── assets/
-│   ├── audio/            # sounds, music, narrator lines (see AUDIO_MANIFEST.md)
+│   ├── audio/            # sounds, music, portal clips (see AUDIO_MANIFEST.md)
 │   ├── fonts/            # DejaVu fonts for the UI
 │   ├── models/           # lamp.glb, mall.glb
 │   └── textures/
@@ -80,7 +90,7 @@ TheWishGoneWrong/
 │   ├── rich_game.*       # RICH RICH
 │   ├── cutie_game.*      # CUTIE PATPOTI
 │   ├── spell_game.*      # THE FINAL TREAT
-│   ├── audio.*           # AudioManager: SFX, music, narrator
+│   ├── audio.*           # AudioManager: SFX, music, portal clips
 │   ├── game_events.h     # game events -> sounds and progress
 │   ├── particles.*       # smoke, sparks, glow, hearts
 │   └── ui.*, gfx.*       # text, panels, icons, shader helpers
@@ -91,6 +101,9 @@ TheWishGoneWrong/
 │   └── requirements-phone.txt
 │
 ├── tests/                # gesture and audio tests
+├── tools/
+│   ├── convert_audio.sh          # M4A / MP3 / FLAC -> Ogg (runs on every build)
+│   └── make_placeholder_sfx.py   # soft placeholder sound effects
 ├── CMakeLists.txt
 ├── README.md
 └── README_ANDROID_REBUILD.md   # full setup, run and troubleshooting guide
@@ -115,7 +128,9 @@ Phone setup, ports, the network protocol and troubleshooting are in [README_ANDR
 Testing without the phone:
 - `TWGW_AUTOPLAY=1 ./build/model_viewer` plays the whole experience with synthetic hands.
 - `TWGW_START=portals|unlock|rich|cutie|treat|ending ./build/model_viewer` jumps to a stage.
-- `./build/model_viewer --audio-check` lists which audio files are present or missing.
+- `./build/model_viewer --audio-check` lists which audio files are present or missing
+  (`TWGW_AUDIO_VERBOSE=1` also shows which file each sound uses, and logs every sound while playing).
+- `TWGW_MUSIC_VOLUME=0 TWGW_SFX_VOLUME=0 TWGW_VOICE_VOLUME=0` runs silently (e.g. with autoplay).
 
 ---
 
@@ -204,16 +219,21 @@ Testing without the phone:
 ---
 
 ## Phase 5 — Audio & Immersion
-**Status: 🚧 System done, audio files needed**
+**Status: ✅ Done; placeholder effects in use**
 
-- [x] Central AudioManager: sound effects, music and narrator on separate volumes.
-- [x] Fades, crossfades, music ducking under the narrator.
+- [x] Central AudioManager: sound effects, music and portal clips on separate volumes.
+- [x] Fades, crossfades, music ducking under the portal clips.
 - [x] Per-sound cooldowns; music never restarts within a scene.
 - [x] The ending song is never cut by a transition.
 - [x] Missing audio files never crash the game and are listed at start-up.
 - [x] Audio manifest listing every file name, purpose and trigger ([assets/audio/AUDIO_MANIFEST.md](assets/audio/AUDIO_MANIFEST.md)).
 - [x] Visual feedback for every user action.
-- [ ] Record / prepare the sound effects, music and narrator lines.
+- [x] One film clip per portal; open portals open when their clip ends, ENTER skips it.
+- [x] Instrumental music in the portal world and the games; the vocal song for the ending (all skip their first 10 s, per-track setting).
+- [x] Portal-world music resumes where it left off instead of restarting.
+- [x] M4A converted to Ogg at build time; long tracks streamed from disk.
+- [x] Soft synthesised placeholder effects for every action (`tools/make_placeholder_sfx.py`), replaceable by real recordings.
+- [ ] Optional: replace placeholder effects with recorded sounds.
 
 ---
 
@@ -245,6 +265,6 @@ The goal is not simply to recreate scenes from the movie, but to turn its themes
 
 ---
 
-**Current focus:** testing the full experience live on the phone, adding the audio, and designing the five coming-soon wishes.
+**Current focus:** testing the full experience live on the phone and designing the five coming-soon wishes.
 
 *Work in progress. Three wishes granted, five to go.* 🪔

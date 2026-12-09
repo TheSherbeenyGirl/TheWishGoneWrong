@@ -294,7 +294,7 @@ const PortalDef DEFS[PortalManager::COUNT] = {
      {1.0f, 0.30f, 0.85f}, {0.08f, 0.04f, 0.14f}, {0.30f, 0.95f, 1.0f}, {0.900f, 0.300f}, 0.068f},
     {PortalId::IndianBroder, "INDIAN BRODER", "Namaste, broder", PortalState::ComingSoon,
      {1.0f, 0.60f, 0.15f}, {0.30f, 0.08f, 0.08f}, {0.20f, 0.85f, 0.75f}, {0.870f, 0.665f}, 0.068f},
-    {PortalId::Leh, "LEH?", "Football", PortalState::ComingSoon,
+    {PortalId::Leh, "LEH?", "Hasan Shehata", PortalState::ComingSoon,
      {0.35f, 1.0f, 0.45f}, {0.03f, 0.25f, 0.08f}, {0.95f, 1.0f, 0.95f}, {0.500f, 0.180f}, 0.058f},
 };
 }  // namespace
@@ -379,6 +379,40 @@ void PortalManager::forceSelect(int i) {
     selectedAt_ = elapsed_;
     portals_[i].progress = 1.0f;
     events_.push(GameEvent::PortalSelected);
+}
+
+void PortalManager::setProgress(int i, float progress) {
+    if (i < 0 || i >= COUNT || selected_ >= 0 || !portals_[i].playable()) return;
+    portals_[i].progress = std::clamp(progress, 0.0f, 1.0f);
+}
+
+bool PortalManager::confirm(int i, float aspect, ParticleSystem& ps) {
+    if (i < 0 || i >= COUNT || selected_ >= 0 || !ready() || !portals_[i].playable()) return false;
+    selectWithBurst(i, aspect, ps);
+    return true;
+}
+
+void PortalManager::selectWithBurst(int i, float aspect, ParticleSystem& ps) {
+    Portal& p = portals_[i];
+    p.progress = 1.0f;
+    selected_ = i;
+    selectedAt_ = elapsed_;
+    events_.push(GameEvent::PortalSelected);
+    for (int k = 0; k < 70; ++k) {    // confirmation burst
+        Particle* s = ps.emit();
+        if (!s) break;
+        const float ang = ps.random01() * 6.2831853f, sp = 0.15f + ps.random01() * 0.55f;
+        s->pos = p.pos;
+        s->vel = glm::vec2(std::cos(ang) / aspect, std::sin(ang)) * sp;
+        s->drag = 2.5f;
+        s->life = 0.6f + ps.random01() * 0.6f;
+        s->size = 0.012f + ps.random01() * 0.02f;
+        s->kind = i == int(PortalId::CutiePatpoti) && k % 2 ? ParticleKind::Heart
+                  : k % 3 == 0 ? ParticleKind::Spark : ParticleKind::Glow;
+        if (s->kind == ParticleKind::Heart) s->size *= 1.6f;
+        s->color = glm::vec4(glm::mix(p.rim, glm::vec3(1.0f), 0.4f), 1.0f);
+        s->fadeIn = 0.02f;
+    }
 }
 
 void PortalManager::startUnlock(PortalId id) {
@@ -467,30 +501,14 @@ int PortalManager::update(float dt, const HandState* hands, size_t handCount, fl
         if (!p.playable()) {
             p.touchTime = p.hovered ? p.touchTime + dt : std::max(0.0f, p.touchTime - dt * 2.0f);
             p.progress = 0.0f;
+        } else if (selected_ < 0 && externalDwell_) {
+            if (!p.hovered) p.progress = 0.0f;   // leaving cancels at once; the caller drives the rest
         } else if (selected_ < 0) {
             if (p.hovered) p.progress += dt / DWELL_SECONDS;
             else p.progress = std::max(0.0f, p.progress - dt / 0.6f);
             if (p.progress >= 1.0f) {
-                p.progress = 1.0f;
-                selected_ = i;
-                selectedAt_ = elapsed_;
+                selectWithBurst(i, aspect, ps);
                 newlySelected = i;
-                events_.push(GameEvent::PortalSelected);
-                for (int k = 0; k < 70; ++k) {    // confirmation burst
-                    Particle* s = ps.emit();
-                    if (!s) break;
-                    const float ang = ps.random01() * 6.2831853f, sp = 0.15f + ps.random01() * 0.55f;
-                    s->pos = p.pos;
-                    s->vel = glm::vec2(std::cos(ang) / aspect, std::sin(ang)) * sp;
-                    s->drag = 2.5f;
-                    s->life = 0.6f + ps.random01() * 0.6f;
-                    s->size = 0.012f + ps.random01() * 0.02f;
-                    s->kind = i == int(PortalId::CutiePatpoti) && k % 2 ? ParticleKind::Heart
-                              : k % 3 == 0 ? ParticleKind::Spark : ParticleKind::Glow;
-                    if (s->kind == ParticleKind::Heart) s->size *= 1.6f;
-                    s->color = glm::vec4(glm::mix(p.rim, glm::vec3(1.0f), 0.4f), 1.0f);
-                    s->fadeIn = 0.02f;
-                }
             }
         }
         if (selected_ >= 0 && selected_ != i) p.alpha = std::max(0.0f, p.alpha - dt / 0.35f);

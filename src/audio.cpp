@@ -22,13 +22,13 @@ namespace {
 constexpr int RATE = 44100;
 constexpr const char* SFX = "Sound effect";
 constexpr const char* MUS = "Music";
-constexpr const char* VOX = "Narrator voice";
+constexpr const char* VOX = "Voice clip";
 
 // clang-format off
 // THE cue table. The manifest (AUDIO_MANIFEST.md) is generated from it.
 const std::vector<CueInfo> TABLE = {
   // ---- Main flow -------------------------------------------------------------------------------
-  {Cue::Snap, "snap", Bus::Sfx, false, true, 0.6f, 0.9f, "", "1. Main flow",
+  {Cue::Snap, "snap", Bus::Sfx, false, false, 0.6f, 0.9f, "", "1. Main flow",
    "A crisp magical finger-snap accent: a click with a short sparkle tail.",
    "The player's snap is recognised on the opening screen.", "0.3-0.8 s"},
   {Cue::SmokeAppear, "smoke_appear", Bus::Sfx, false, true, 2.0f, 0.85f, "", "1. Main flow",
@@ -49,10 +49,16 @@ const std::vector<CueInfo> TABLE = {
   {Cue::PortalsEmerge, "portals_emerge", Bus::Sfx, false, true, 3.0f, 0.8f, "", "1. Main flow",
    "Several magical whooshes rising and spreading out, ending in a shimmer.",
    "When the portals fly out of the lamp.", "1.5-2.5 s"},
+  {Cue::LampHum, "lamp_hum", Bus::Sfx, true, false, 0.0f, 0.22f, "", "1. Main flow",
+   "A low, warm magical hum with a slow shimmer. Must loop seamlessly; very quiet.",
+   "Loops softly while the lamp is visible (from its reveal until a portal is entered).", "4-10 s (loop)"},
+  {Cue::LampRub, "lamp_rub", Bus::Sfx, true, false, 0.0f, 0.5f, "", "1. Main flow",
+   "Soft brass being rubbed: a gentle airy friction with a rising warm tone. Must loop.",
+   "Loops while a hand rests on / rubs the lamp to wake it; stops when the hand leaves.", "1-3 s (loop)"},
   // ---- Portals and transitions -----------------------------------------------------------------
-  {Cue::PortalHover, "portal_hover", Bus::Sfx, false, true, 0.5f, 0.55f, "", "2. Portals and transitions",
-   "A short soft magical hum / chime: the portal notices your hand.",
-   "A hand moves onto a playable portal.", "0.3-0.7 s"},
+  {Cue::PortalHover, "portal_hover", Bus::Sfx, false, true, 0.15f, 0.45f, "", "2. Portals and transitions",
+   "A short soft magical hum / chime: the portal notices your hand (played at a different pitch per portal).",
+   "A hand moves onto any portal.", "0.3-0.7 s"},
   {Cue::PortalSelect, "portal_select", Bus::Sfx, false, true, 1.0f, 0.9f, "", "2. Portals and transitions",
    "A confident confirmation chime with a rising sparkle.",
    "The hand has rested long enough: the portal is chosen.", "0.6-1.2 s"},
@@ -71,7 +77,7 @@ const std::vector<CueInfo> TABLE = {
   {Cue::PortalEnter, "portal_enter", Bus::Sfx, false, true, 1.0f, 0.9f, "", "2. Portals and transitions",
    "A swirling vortex rush that ends with a soft 'pop' into a new world.",
    "The portal opens and swallows the view; the mini-game starts.", "1.0-1.6 s"},
-  {Cue::SwipeHome, "swipe_home", Bus::Sfx, false, true, 0.8f, 0.8f, "", "2. Portals and transitions",
+  {Cue::SwipeHome, "swipe_home", Bus::Sfx, false, true, 0.8f, 0.8f, "swipeup", "2. Portals and transitions",
    "A quick upward swish.", "The swipe-up gesture is recognised in a game.", "0.3-0.7 s"},
   {Cue::GameExit, "game_exit", Bus::Sfx, false, true, 1.0f, 0.8f, "", "2. Portals and transitions",
    "A rising airy transition, like being lifted out of the scene.",
@@ -136,35 +142,46 @@ const std::vector<CueInfo> TABLE = {
   {Cue::CertificateStamp, "certificate_stamp", Bus::Sfx, false, true, 2.0f, 1.0f, "", "5. THE FINAL TREAT and ending",
    "A big satisfying stamp 'THUNK' on paper with a sparkle.", "The final seal lands on the certificate in the ending.",
    "0.6-1.2 s"},
+  {Cue::Confetti, "confetti", Bus::Sfx, false, false, 2.0f, 0.6f, "", "5. THE FINAL TREAT and ending",
+   "A soft celebratory flutter of paper confetti with a gentle sparkle.",
+   "Right after the certificate stamp, as the gold confetti starts to fall.", "1.5-3.0 s"},
   // ---- Music --------------------------------------------------------------------------------------
-  {Cue::MusicPortalWorld, "music_portal_world", Bus::Music, true, true, 0.0f, 0.55f, "main_theme", "6. Music",
+  {Cue::MusicPortalWorld, "music_portal_world", Bus::Music, true, true, 0.0f, 0.55f, "main_theme,Background_no_lyrics",
+   "6. Music",
    "Main theme for the portal world: magical, a little comic, oriental colour. Loops seamlessly.",
-   "From the awakened lamp through the portal world (fades under cinematics).", "1-3 min (loop)"},
-  {Cue::MusicRich, "music_rich", Bus::Music, true, true, 0.0f, 0.45f, "rich_music", "6. Music",
+   "From the awakened lamp through the portal world (fades under cinematics); resumes where it left off.",
+   "1-3 min (loop)", 10.0f, true},
+  {Cue::MusicRich, "music_rich", Bus::Music, true, true, 0.0f, 0.45f, "rich_music,Background_no_lyrics", "6. Music",
    "Flashy, comic 'money' groove. Leave room for the coin sounds.", "During RICH RICH.",
-   "1-3 min (loop)"},
-  {Cue::MusicCutie, "music_cutie", Bus::Music, true, true, 0.0f, 0.45f, "cutie_music", "6. Music",
-   "Dreamy romantic theme.", "During CUTIE PATPOTI.", "1-3 min (loop)"},
-  {Cue::MusicFinalTreat, "music_final_treat", Bus::Music, true, true, 0.0f, 0.45f, "final_treat_music", "6. Music",
-   "Warm, emotional, building theme: the journey's conclusion.", "During THE FINAL TREAT.", "1-3 min (loop)"},
-  {Cue::MusicEnding, "music_ending", Bus::Music, false, true, 0.0f, 0.75f, "final_ending_song", "6. Music",
-   "The film's ending song (your file). Plays once and is never cut by scene changes.",
-   "The final cinematic after THE FINAL TREAT.", "full song"},
-  // ---- Narrator -----------------------------------------------------------------------------------
-  {Cue::NarratorSummon, "narrator_summon", Bus::Voice, false, true, 5.0f, 1.0f, "1", "7. Narrator",
-   "Narrator: a short line as the lamp is summoned (e.g. introducing the lamp and the wishes).",
-   "Right after the snap, during the smoke.", "3-8 s"},
-  {Cue::NarratorRichIntro, "narrator_rich_intro", Bus::Voice, false, true, 5.0f, 1.0f,
-   "wish_rich,wish rich,wishrich,wish-rich", "7. Narrator",
-   "Narrator: introduces Beheeg's wish to be rich.", "Cinematic intro before RICH RICH.", "3-8 s"},
-  {Cue::NarratorCutieIntro, "narrator_cutie_intro", Bus::Voice, false, true, 5.0f, 1.0f, "", "7. Narrator",
-   "Narrator: introduces Beheeg's wish to win her heart.", "Cinematic intro before CUTIE PATPOTI.", "3-8 s"},
-  {Cue::NarratorTreatIntro, "narrator_treat_intro", Bus::Voice, false, true, 5.0f, 1.0f, "", "7. Narrator",
-   "Narrator: now Beheeg helps Mared with his certificate.", "Cinematic intro before THE FINAL TREAT.", "3-8 s"},
-  {Cue::NarratorTreatUnlocked, "narrator_treat_unlocked", Bus::Voice, false, false, 5.0f, 1.0f, "", "7. Narrator",
-   "Narrator: a short remark that one last wish is now open.", "Right after THE FINAL TREAT unlocks.", "2-5 s"},
-  {Cue::NarratorEnding, "narrator_ending", Bus::Voice, false, false, 5.0f, 1.0f, "", "7. Narrator",
-   "Narrator: a short closing line before the ending song.", "Start of the final cinematic.", "3-8 s"},
+   "1-3 min (loop)", 10.0f},
+  {Cue::MusicCutie, "music_cutie", Bus::Music, true, true, 0.0f, 0.45f, "cutie_music,Background_no_lyrics", "6. Music",
+   "Dreamy romantic theme.", "During CUTIE PATPOTI.", "1-3 min (loop)", 10.0f},
+  {Cue::MusicFinalTreat, "music_final_treat", Bus::Music, true, true, 0.0f, 0.45f,
+   "final_treat_music,Background_no_lyrics", "6. Music",
+   "Warm, emotional, building theme: the journey's conclusion.", "During THE FINAL TREAT.", "1-3 min (loop)", 10.0f},
+  {Cue::MusicEnding, "music_ending", Bus::Music, false, true, 0.0f, 0.75f, "final_ending_song,background_with_lyrics",
+   "6. Music",
+   "The film's ending song with vocals (your file). Plays once and is never cut by scene changes.",
+   "Mared receives his certificate: the final cinematic after THE FINAL TREAT.", "full song", 10.0f},
+  // ---- Portal clips ------------------------------------------------------------------------------
+  {Cue::PortalClipRich, "richguy", Bus::Voice, false, true, 0.0f, 0.85f, "portal_rich_rich", "7. Portal clips",
+   "Film clip for RICH RICH.", "A hand hovers RICH RICH; when it finishes, the wish opens.", "5-30 s"},
+  {Cue::PortalClipCutie, "soma", Bus::Voice, false, true, 0.0f, 0.85f, "portal_cutie_patpoti", "7. Portal clips",
+   "Film clip for CUTIE PATPOTI.", "A hand hovers CUTIE PATPOTI; when it finishes, the wish opens.", "5-30 s"},
+  {Cue::PortalClipTreat, "final treat", Bus::Voice, false, true, 0.0f, 1.0f, "portal_final_treat", "7. Portal clips",
+   "Film clip for THE FINAL TREAT.",
+   "A hand hovers THE FINAL TREAT (locked: plays while hovered; unlocked: the wish opens when it finishes).", "5-40 s"},
+  {Cue::PortalClipSoWhat, "captain_misho", Bus::Voice, false, true, 0.0f, 0.8f, "portal_so_what", "7. Portal clips",
+   "Film clip for SO WHAT? (gym).", "A hand hovers SO WHAT? (coming soon: plays while hovered).", "5-30 s"},
+  {Cue::PortalClipToxic, "Elkbeer_awy", Bus::Voice, false, true, 0.0f, 0.85f, "portal_toxic_masculinity",
+   "7. Portal clips", "Film clip for TOXIC MASCULINITY.",
+   "A hand hovers TOXIC MASCULINITY (coming soon: plays while hovered).", "5-30 s"},
+  {Cue::PortalClipGandD, "h_dabour", Bus::Voice, false, true, 0.0f, 0.85f, "portal_g_and_d", "7. Portal clips",
+   "Film clip for G&D.", "A hand hovers G&D (coming soon: plays while hovered).", "5-30 s"},
+  {Cue::PortalClipIndian, "indianguy", Bus::Voice, false, true, 0.0f, 0.9f, "portal_indian_broder", "7. Portal clips",
+   "Film clip for INDIAN BRODER.", "A hand hovers INDIAN BRODER (coming soon: plays while hovered).", "5-30 s"},
+  {Cue::PortalClipLeh, "shehata", Bus::Voice, false, true, 0.0f, 0.8f, "portal_leh", "7. Portal clips",
+   "Film clip for LEH? (Hasan Shehata).", "A hand hovers LEH? (coming soon: plays while hovered).", "5-30 s"},
 };
 // clang-format on
 
@@ -275,54 +292,184 @@ const CueInfo& cueInfo(Cue c) {
 }
 
 // ------------------------------------------------------------------ clips ---
+namespace {
+// Header of a PCM / float WAV, read without loading the samples (for streaming).
+struct WavInfo {
+    uint16_t format = 0, channels = 0, bits = 0;
+    uint32_t rate = 0;
+    size_t dataOffset = 0, frames = 0;
+};
+bool readWavHeader(const std::string& path, WavInfo& w, std::string& why) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { why = "cannot open"; return false; }
+    f.seekg(0, std::ios::end);
+    const size_t fileSize = size_t(f.tellg());
+    f.seekg(0);
+    char riff[12];
+    if (!f.read(riff, 12) || std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
+        why = "not a RIFF/WAVE file";
+        return false;
+    }
+    size_t dataSize = 0;
+    size_t at = 12;
+    while (at + 8 <= fileSize) {
+        uint8_t head[8];
+        f.seekg(std::streamoff(at));
+        if (!f.read(reinterpret_cast<char*>(head), 8)) break;
+        const uint32_t chunk = uint32_t(head[4]) | (uint32_t(head[5]) << 8) | (uint32_t(head[6]) << 16) | (uint32_t(head[7]) << 24);
+        const size_t body = at + 8;
+        if (std::memcmp(head, "fmt ", 4) == 0 && chunk >= 16) {
+            std::vector<uint8_t> b(std::min<uint32_t>(chunk, 64));
+            f.read(reinterpret_cast<char*>(b.data()), std::streamsize(b.size()));
+            w.format = u16(b, 0); w.channels = u16(b, 2); w.rate = u32(b, 4); w.bits = u16(b, 14);
+            if (w.format == 0xFFFE && b.size() >= 26) w.format = u16(b, 24);   // WAVE_FORMAT_EXTENSIBLE
+        } else if (std::memcmp(head, "data", 4) == 0) {
+            w.dataOffset = body;
+            dataSize = std::min<size_t>(chunk, fileSize - body);   // tolerate a truncated data chunk
+            break;
+        }
+        at = body + chunk + (chunk & 1u);
+    }
+    if ((w.format != 1 && w.format != 3) || w.channels < 1 || w.channels > 2 || w.rate < 8000 || w.rate > 192000 ||
+        !dataSize) {
+        why = "unsupported WAV (use PCM 8/16/24/32-bit or float, mono or stereo)";
+        return false;
+    }
+    if (!((w.format == 1 && (w.bits == 8 || w.bits == 16 || w.bits == 24 || w.bits == 32)) ||
+          (w.format == 3 && w.bits == 32))) {
+        why = "unsupported WAV sample format";
+        return false;
+    }
+    w.frames = dataSize / (size_t(w.bits / 8) * w.channels);
+    return w.frames > 0;
+}
+// Music shorter than its offset plus this keeps playing from the start.
+constexpr float MIN_SECONDS_AFTER_OFFSET = 5.0f;
+// Anything longer than this is streamed from disk instead of decoded into memory.
+constexpr float STREAM_LONGER_THAN = 12.0f;
+constexpr size_t MAX_VOICES = 48;
+}  // namespace
+
 struct AudioManager::Clip {
+    enum class Source { Memory, Vorbis, Wav };
     std::string path;
-    std::vector<int16_t> pcm;    // stereo 44.1 kHz, empty when streamed
-    bool streamed = false;       // long .ogg music: decoded while playing
+    Source source = Source::Memory;
+    std::vector<int16_t> pcm;    // Memory: stereo 44.1 kHz
+    WavInfo wav;                 // Wav: header of the streamed file
+    int srcRate = RATE;          // sample rate of the frames counted below
+    size_t srcFrames = 0;        // length in source frames
+    size_t startFrame = 0;       // music offset (and loop point), in source frames
     float seconds = 0.0f;
+    bool streamed() const { return source != Source::Memory; }
 };
 
 struct AudioManager::Voice {
     Cue cue = Cue::None;
     Bus bus = Bus::Sfx;
     std::shared_ptr<Clip> clip;
-    size_t frame = 0;
+    double pos = 0.0;            // Memory: position in frames (fractional when pitched)
+    double rate = 1.0;           // source frames per output frame
+    // Streaming state: sbuf holds decoded stereo frames, the first one is source frame `base`.
     stb_vorbis* vorbis = nullptr;
-    int srcRate = RATE;
+    std::ifstream wavFile;
+    size_t wavCursor = 0;
+    std::vector<uint8_t> raw;
     std::vector<short> sbuf;
     size_t sframes = 0;
-    double spos = 0.0;
+    double spos = 0.0, base = 0.0;
     float gain = 1.0f, target = 1.0f, step = 1.0f;   // step: gain change per output frame
-    bool loop = false, stopAtZero = false, done = false, isProtected = false;
+    bool loop = false, stopAtZero = false, done = false, ended = false, isProtected = false, exclusive = false;
+    uint32_t token = 0;
     ~Voice() { if (vorbis) stb_vorbis_close(vorbis); }
+
+    bool open() {
+        if (!clip->streamed()) return true;
+        sbuf.resize(4096 * 2);
+        if (clip->source == Clip::Source::Vorbis) {
+            int err = 0;
+            vorbis = stb_vorbis_open_filename(clip->path.c_str(), &err, nullptr);
+            return vorbis != nullptr;
+        }
+        wavFile.open(clip->path, std::ios::binary);
+        return bool(wavFile);
+    }
+    // Decodes up to cap stereo frames from the stream; returns how many.
+    int pull(short* dst, size_t cap) {
+        if (clip->source == Clip::Source::Vorbis)
+            return stb_vorbis_get_samples_short_interleaved(vorbis, 2, dst, int(cap * 2));
+        const WavInfo& w = clip->wav;
+        const size_t left = w.frames > wavCursor ? w.frames - wavCursor : 0;
+        const size_t n = std::min(cap, left);
+        if (n == 0) return 0;
+        const size_t bps = w.bits / 8, fb = bps * w.channels;
+        raw.resize(n * fb);
+        wavFile.read(reinterpret_cast<char*>(raw.data()), std::streamsize(raw.size()));
+        const size_t got = size_t(wavFile.gcount()) / fb;
+        for (size_t i = 0; i < got; ++i)
+            for (int ch = 0; ch < 2; ++ch) {
+                const size_t o = i * fb + size_t(w.channels == 1 ? 0 : ch) * bps;
+                float v;
+                if (w.format == 3) std::memcpy(&v, raw.data() + o, 4);
+                else if (w.bits == 8) v = (float(raw[o]) - 128.0f) / 128.0f;
+                else if (w.bits == 16) v = float(int16_t(u16(raw, o))) / 32768.0f;
+                else if (w.bits == 24) {
+                    int32_t s = int32_t(raw[o]) | (int32_t(raw[o + 1]) << 8) | (int32_t(raw[o + 2]) << 16);
+                    if (s & 0x800000) s |= ~0xffffff;
+                    v = float(s) / 8388608.0f;
+                } else v = float(double(int32_t(u32(raw, o))) / 2147483648.0);
+                dst[i * 2 + ch] = short(std::clamp(v, -1.0f, 1.0f) * 32767.0f);
+            }
+        wavCursor += got;
+        return int(got);
+    }
+    // Moves playback to a source frame (clamped to the clip).
+    void seek(size_t frame) {
+        frame = std::min(frame, clip->srcFrames > 0 ? clip->srcFrames - 1 : 0);
+        if (!clip->streamed()) { pos = double(frame); return; }
+        if (clip->source == Clip::Source::Vorbis) {
+            if (!stb_vorbis_seek(vorbis, unsigned(frame))) { stb_vorbis_seek_start(vorbis); frame = 0; }
+        } else {
+            wavFile.clear();
+            wavFile.seekg(std::streamoff(clip->wav.dataOffset + frame * (clip->wav.bits / 8) * clip->wav.channels));
+            wavCursor = frame;
+        }
+        sframes = 0;
+        spos = 0.0;
+        base = double(frame);
+    }
+    double position() const { return clip->streamed() ? base + spos : pos; }
+    float elapsedSeconds() const {
+        return float((position() - double(clip->startFrame)) / double(std::max(1, clip->srcRate)));
+    }
     // One stereo frame; false when the voice has ended.
     bool next(float& l, float& r) {
-        if (!clip->streamed) {
+        if (!clip->streamed()) {
             const size_t n = clip->pcm.size() / 2;
-            if (frame >= n) {
-                if (!loop || n == 0) return false;
-                frame = 0;
+            if (n == 0) return false;
+            if (pos >= double(n)) {
+                if (!loop) return false;
+                pos = double(std::min(clip->startFrame, n - 1));
             }
-            l = clip->pcm[frame * 2] / 32768.0f;
-            r = clip->pcm[frame * 2 + 1] / 32768.0f;
-            ++frame;
+            const size_t i = size_t(pos), j = std::min(i + 1, n - 1);
+            const float m = float(pos - double(i));
+            l = (clip->pcm[i * 2] * (1.0f - m) + clip->pcm[j * 2] * m) / 32768.0f;
+            r = (clip->pcm[i * 2 + 1] * (1.0f - m) + clip->pcm[j * 2 + 1] * m) / 32768.0f;
+            pos += rate;
             return true;
         }
-        const double stepSrc = double(srcRate) / RATE;
         int guard = 0;
         while (spos + 1.0 >= double(sframes)) {
             if (sframes > 0) {   // keep the last frame for interpolation
                 sbuf[0] = sbuf[(sframes - 1) * 2];
                 sbuf[1] = sbuf[(sframes - 1) * 2 + 1];
                 spos -= double(sframes - 1);
+                base += double(sframes - 1);
                 sframes = 1;
             }
-            const size_t cap = sbuf.size() / 2;
-            const int got = stb_vorbis_get_samples_short_interleaved(vorbis, 2, sbuf.data() + sframes * 2,
-                                                                     int((cap - sframes) * 2));
+            const int got = pull(sbuf.data() + sframes * 2, sbuf.size() / 2 - sframes);
             if (got <= 0) {
                 if (!loop || ++guard > 1) return false;
-                stb_vorbis_seek_start(vorbis);
+                seek(clip->startFrame);   // loops return to the offset
                 continue;
             }
             sframes += size_t(got);
@@ -331,10 +478,17 @@ struct AudioManager::Voice {
         const float m = float(spos - double(i));
         l = (sbuf[i * 2] * (1.0f - m) + sbuf[i * 2 + 2] * m) / 32768.0f;
         r = (sbuf[i * 2 + 1] * (1.0f - m) + sbuf[i * 2 + 3] * m) / 32768.0f;
-        spos += stepSrc;
+        spos += rate;
         return true;
     }
 };
+
+Cue portalClip(int portal) {
+    static const Cue clips[] = {Cue::PortalClipRich,  Cue::PortalClipCutie, Cue::PortalClipTreat,
+                                Cue::PortalClipSoWhat, Cue::PortalClipToxic, Cue::PortalClipGandD,
+                                Cue::PortalClipIndian, Cue::PortalClipLeh};
+    return portal >= 0 && portal < 8 ? clips[portal] : Cue::None;
+}
 
 AudioManager::AudioManager() {
     for (auto& v : busVolume_) v.store(1.0f);
@@ -359,21 +513,30 @@ void AudioManager::init(const std::string& dir) {
     if (std::filesystem::is_directory(dir_, ec))
         for (const auto& e : std::filesystem::directory_iterator(dir_, ec))
             if (e.is_regular_file(ec)) files[lower(e.path().filename().string())] = e.path().string();
+    auto isUnconvertible = [](const std::string& ext) {
+        return ext == ".mp3" || ext == ".m4a" || ext == ".flac" || ext == ".aac";
+    };
     std::set<std::string> used;
     std::vector<const CueInfo*> missingEssential, missingOptional;
     int loaded = 0;
     for (const CueInfo& info : TABLE) {
         std::vector<std::string> names{info.name};
         for (const auto& a : splitAliases(info.aliases)) names.push_back(a);
-        std::string found;
+        std::string found, unconverted;
         for (const auto& n : names) {
             for (const char* ext : {".ogg", ".wav"}) {
                 auto it = files.find(lower(n + ext));
                 if (it != files.end()) { found = it->second; used.insert(it->first); break; }
             }
             if (!found.empty()) break;
+            for (const char* ext : {".m4a", ".mp3", ".flac", ".aac"})
+                if (unconverted.empty() && files.count(lower(n + ext))) unconverted = files[lower(n + ext)];
         }
         if (found.empty()) {
+            if (!unconverted.empty())
+                std::cerr << "[audio] " << info.name << ": found " << unconverted
+                          << " but M4A/MP3/FLAC cannot be decoded directly; run tools/convert_audio.sh "
+                             "(or rebuild) to create the .ogg next to it. This cue stays silent.\n";
             (info.essential ? missingEssential : missingOptional).push_back(&info);
             continue;
         }
@@ -382,28 +545,71 @@ void AudioManager::init(const std::string& dir) {
         std::string why;
         const bool ogg = lower(std::filesystem::path(found).extension().string()) == ".ogg";
         bool ok = false;
-        if (ogg && info.bus == Bus::Music) {
+        // Probe the length first: music and long clips are streamed, the rest decoded once.
+        float probed = 0.0f;
+        WavInfo wav;
+        stb_vorbis* probe = nullptr;
+        if (ogg) {
             int err = 0;
-            stb_vorbis* v = stb_vorbis_open_filename(found.c_str(), &err, nullptr);
-            if (v) {
-                clip->streamed = true;
-                clip->seconds = stb_vorbis_stream_length_in_seconds(v);
-                stb_vorbis_close(v);
-                ok = true;
-            } else why = "cannot open Ogg Vorbis (error " + std::to_string(err) + ")";
-        } else {
-            ok = ogg ? loadOgg(found, clip->pcm, why) : loadWav(found, clip->pcm, why);
-            clip->seconds = float(clip->pcm.size() / 2) / float(RATE);
+            probe = stb_vorbis_open_filename(found.c_str(), &err, nullptr);
+            if (probe) probed = stb_vorbis_stream_length_in_seconds(probe);
+            else why = "cannot open Ogg Vorbis (error " + std::to_string(err) + ")";
+        } else if (readWavHeader(found, wav, why)) {
+            probed = float(double(wav.frames) / wav.rate);
         }
+        if (probe || wav.frames) {
+            if (info.bus == Bus::Music || probed > STREAM_LONGER_THAN) {
+                if (probe) {
+                    clip->source = Clip::Source::Vorbis;
+                    clip->srcRate = int(stb_vorbis_get_info(probe).sample_rate);
+                    clip->srcFrames = stb_vorbis_stream_length_in_samples(probe);
+                } else {
+                    clip->source = Clip::Source::Wav;
+                    clip->wav = wav;
+                    clip->srcRate = int(wav.rate);
+                    clip->srcFrames = wav.frames;
+                }
+                clip->seconds = probed;
+                ok = clip->srcFrames > 0;
+                if (!ok) why = "empty stream";
+            } else {
+                ok = ogg ? loadOgg(found, clip->pcm, why) : loadWav(found, clip->pcm, why);
+                clip->srcFrames = clip->pcm.size() / 2;
+                clip->seconds = float(clip->srcFrames) / float(RATE);
+            }
+        }
+        if (probe) stb_vorbis_close(probe);
         if (!ok) {
             std::cerr << "[audio] UNREADABLE " << found << ": " << why << " (that cue stays silent)\n";
             (info.essential ? missingEssential : missingOptional).push_back(&info);
             continue;
         }
+        // Music offset (e.g. skip a 10 s intro). Never applied to effects or voice;
+        // a track too short for it plays from the start.
+        if (info.bus == Bus::Music && info.startAt > 0.0f) {
+            if (clip->seconds >= info.startAt + MIN_SECONDS_AFTER_OFFSET)
+                clip->startFrame = size_t(double(info.startAt) * clip->srcRate);
+            else
+                std::cout << "[audio] " << info.name << " is only " << clip->seconds << " s: playing it from 0 s instead of "
+                          << info.startAt << " s\n";
+        }
         clips_[size_t(info.cue)] = clip;
         ++loaded;
     }
     std::cout << "[audio] " << loaded << " of " << TABLE.size() << " sounds loaded from " << dir_ << "/\n";
+    verbose_ = std::getenv("TWGW_AUDIO_VERBOSE") != nullptr;
+    if (verbose_) {
+        for (const CueInfo& info : TABLE) {
+            const auto& c = clips_[size_t(info.cue)];
+            if (!c) continue;
+            std::cout << "          " << info.name << " <- " << std::filesystem::path(c->path).filename().string() << "  "
+                      << c->seconds << " s, " << (c->source == Clip::Source::Vorbis ? "streamed ogg"
+                                                 : c->source == Clip::Source::Wav  ? "streamed wav"
+                                                                                   : "in memory")
+                      << (c->startFrame ? ", starts at " + std::to_string(double(c->startFrame) / c->srcRate) + " s" : "")
+                      << "\n";
+        }
+    }
     auto list = [](const std::vector<const CueInfo*>& v) {
         for (const CueInfo* i : v)
             std::cout << "          " << i->name << (i->bus == Bus::Music ? ".ogg" : ".wav") << "  - " << i->trigger << "\n";
@@ -418,10 +624,11 @@ void AudioManager::init(const std::string& dir) {
     }
     for (const auto& [name, path] : files) {
         const std::string ext = lower(std::filesystem::path(name).extension().string());
+        const std::string stem = name.substr(0, name.size() - ext.size());
         if ((ext == ".wav" || ext == ".ogg") && !used.count(name))
             std::cout << "[audio] NOTE: " << path << " does not match any sound name (see AUDIO_MANIFEST.md)\n";
-        if (ext == ".mp3" || ext == ".m4a" || ext == ".flac" || ext == ".aac")
-            std::cout << "[audio] NOTE: " << path << " is not supported: convert it to .ogg or .wav\n";
+        if (isUnconvertible(ext) && !files.count(stem + ".ogg"))
+            std::cout << "[audio] WARNING: " << path << " is not converted yet: run tools/convert_audio.sh\n";
     }
     if (!missingEssential.empty() || !missingOptional.empty())
         std::cout << "[audio] Put the files in " << dir_ << "/ with exactly these names (.ogg or .wav).\n";
@@ -452,7 +659,7 @@ void AudioManager::send(const Command& c) {
     wake_.notify_one();
 }
 
-bool AudioManager::play(Cue c, float gain) {
+bool AudioManager::play(Cue c, float gain, float pitch) {
     if (!has(c)) return false;
     const CueInfo& info = cueInfo(c);
     if (info.bus == Bus::Music) { setMusic(c); return true; }
@@ -464,16 +671,49 @@ bool AudioManager::play(Cue c, float gain) {
         return false;
     last = now;
     if (!available_) return false;
-    send({Command::Play, c, info.gain * gain, 0.0f});
+    Command cmd{Command::Play, c, info.gain * gain, 0.0f};
+    cmd.pitch = pitch;
+    send(cmd);
+    if (verbose_) std::cout << "[sfx] " << info.name << (pitch != 1.0f ? " (pitch " + std::to_string(pitch) + ")" : "") << "\n";
     return true;
+}
+
+uint32_t AudioManager::playExclusive(Cue c, float fadeIn) {
+    if (!has(c) || !available_) return 0;
+    const uint32_t token = ++nextToken_;
+    Command cmd{Command::Exclusive, c, cueInfo(c).gain, fadeIn};
+    cmd.token = token;
+    send(cmd);
+    return token;
+}
+void AudioManager::stopExclusive(float fade) {
+    if (available_) send({Command::StopExclusive, Cue::None, 0.0f, fade});
+}
+float AudioManager::exclusiveElapsed(uint32_t token) const {
+    if (token == 0) return 0.0f;
+    if (exclusiveEnded_.load() == token) return 1e9f;
+    return exclusivePlaying_.load() == token ? exclusiveSeconds_.load() : 0.0f;
+}
+bool AudioManager::exclusiveFinished(uint32_t token) const { return token != 0 && exclusiveEnded_.load() == token; }
+
+void AudioManager::pauseMusic(bool paused) {
+    if (available_) send({Command::Pause, Cue::None, paused ? 1.0f : 0.0f, 0.0f});
+}
+void AudioManager::seekMusic(float seconds) {
+    if (!available_) return;
+    Command cmd{Command::Seek, Cue::None, 0.0f, 0.0f};
+    cmd.pitch = seconds;
+    send(cmd);
 }
 
 void AudioManager::startLoop(Cue c, float fade) {
     if (!has(c) || !available_) return;
+    if (verbose_) std::cout << "[sfx] loop start " << cueInfo(c).name << "\n";
     send({Command::Loop, c, cueInfo(c).gain, fade});
 }
 void AudioManager::stopLoop(Cue c, float fade) {
     if (!available_) return;
+    if (verbose_ && has(c)) std::cout << "[sfx] loop stop " << cueInfo(c).name << "\n";
     send({Command::StopCue, c, 0.0f, fade});
 }
 
@@ -500,7 +740,13 @@ void AudioManager::setMusic(Cue c, float fade, bool protect) {
     }
     if (c != Cue::None) ++musicStarts_[size_t(c)];
     std::cout << "[audio] music -> " << (c == Cue::None ? "silence" : cueInfo(c).name) << "\n";
-    if (!available_) return;
+    if (!available_) {   // the output is not open yet: send it (with its protection) once it is
+        resendMusic_ = true;
+        resendProtect_ = protect;
+        resendFade_ = fade;
+        return;
+    }
+    resendMusic_ = false;
     if (protect && c != Cue::None) { protectWaiting_ = true; protectSentStarts_ = protectedStarted_.load(); }
     send({Command::Music, c, c == Cue::None ? 0.0f : cueInfo(c).gain, fade, protect});
 }
@@ -521,6 +767,13 @@ void AudioManager::setMusicDim(float level, float fade) {
 }
 
 void AudioManager::update(float) {
+    if (resendMusic_ && available_) {
+        resendMusic_ = false;
+        const Cue c = musicTarget_;
+        musicTarget_ = Cue::Count;   // force the send
+        if (c != Cue::None) --musicStarts_[size_t(c)];   // a re-send is not a new start
+        setMusic(c, resendFade_, resendProtect_);
+    }
     // The protected song has been picked up by the mixer once its start count moves.
     if (protectWaiting_ && protectedStarted_.load() != protectSentStarts_) protectWaiting_ = false;
     if (pendingQueued_ && !musicProtected()) {
@@ -545,20 +798,19 @@ void AudioManager::toggleMute() {
 // ------------------------------------------------------------ mixer thread ---
 void AudioManager::mix(float* out, size_t frames) {
     std::fill(out, out + frames * 2, 0.0f);
-    int voiceBus = 0, prot = 0;
-    for (const auto& v : voices_) {
-        if (v->bus == Bus::Voice) ++voiceBus;
-        if (v->isProtected) ++prot;
-    }
+    int voiceBus = 0;
+    for (const auto& v : voices_)
+        if (v->bus == Bus::Voice && !v->stopAtZero) ++voiceBus;
     const float duckTarget = voiceBus > 0 ? 0.35f : 1.0f;
     const float duckStep = 1.0f / (0.25f * RATE);
     const float master = muted_.load() ? 0.0f : 1.0f;
     const float vol[3] = {busVolume_[0].load(), busVolume_[1].load(), busVolume_[2].load()};
     for (auto& v : voices_) {
+        if (musicPaused_ && v->bus == Bus::Music) continue;   // paused music holds its place
         const float busGain = vol[size_t(v->bus)] * master;
         for (size_t f = 0; f < frames; ++f) {
             float l = 0.0f, r = 0.0f;
-            if (!v->next(l, r)) { v->done = true; break; }
+            if (!v->next(l, r)) { v->done = v->ended = true; break; }
             if (v->gain != v->target) {
                 if (v->gain < v->target) v->gain = std::min(v->target, v->gain + v->step);
                 else v->gain = std::max(v->target, v->gain - v->step);
@@ -575,11 +827,29 @@ void AudioManager::mix(float* out, size_t frames) {
     duck_ = duck_ < duckTarget ? std::min(duckTarget, duck_ + blockStep) : std::max(duckTarget, duck_ - blockStep);
     const float dimStep = dimRate_ * float(frames);
     dim_ = dim_ < dimTarget_ ? std::min(dimTarget_, dim_ + dimStep) : std::max(dimTarget_, dim_ - dimStep);
+    // Bookkeeping for voices that finished: resumable music remembers where it
+    // faded out, an exclusive clip that played to its end reports it.
+    for (const auto& v : voices_) {
+        if (!v->done) continue;
+        if (v->bus == Bus::Music && cueInfo(v->cue).resume)
+            resumeAt_[size_t(v->cue)] = v->ended ? 0.0 : v->position();
+        if (v->exclusive && v->ended) exclusiveEnded_.store(v->token);
+    }
     voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const auto& v) { return v->done; }), voices_.end());
+    int prot = 0;
+    float musicAt = -1.0f;
+    uint32_t exclusiveToken = 0;
+    float exclusiveSeconds = 0.0f;
+    for (const auto& v : voices_) {
+        if (v->isProtected) ++prot;
+        if (v->exclusive && !v->stopAtZero) { exclusiveToken = v->token; exclusiveSeconds = v->elapsedSeconds(); }
+        if (v->bus == Bus::Music && !v->stopAtZero) musicAt = float(v->position() / std::max(1, v->clip->srcRate));
+    }
+    musicSeconds_.store(musicAt);
     voicesPlaying_.store(voiceBus);
-    prot = 0;
-    for (const auto& v : voices_) if (v->isProtected) ++prot;
     protectedPlaying_.store(prot);
+    exclusiveSeconds_.store(exclusiveSeconds);
+    exclusivePlaying_.store(exclusiveToken);
     // Soft limiter so many overlapping sounds never clip harshly.
     for (size_t i = 0; i < frames * 2; ++i) {
         const float x = out[i];
@@ -602,6 +872,11 @@ void AudioManager::run() {
     std::vector<float> mixed(FRAMES * 2);
     std::vector<int16_t> output(FRAMES * 2);
     auto fadeStep = [](float fade, float span) { return fade <= 0.0f ? 1e9f : std::max(span, 1e-4f) / (fade * RATE); };
+    auto fadeOut = [&](Voice& v, float fade) {
+        v.target = 0.0f;
+        v.stopAtZero = true;
+        v.step = fadeStep(fade, v.gain);
+    };
     while (true) {
         std::deque<Command> cmds;
         {
@@ -612,19 +887,14 @@ void AudioManager::run() {
             cmds.swap(commands_);
         }
         for (const Command& c : cmds) {
-            auto start = [&](Cue cue, float gain, float fade, bool loop) {
+            auto start = [&](Cue cue, float gain, float fade, bool loop, float pitch = 1.0f) -> Voice* {
                 auto v = std::make_unique<Voice>();
                 v->cue = cue;
                 v->bus = cueInfo(cue).bus;
                 v->clip = clips_[size_t(cue)];
                 v->loop = loop;
-                if (v->clip->streamed) {
-                    int err = 0;
-                    v->vorbis = stb_vorbis_open_filename(v->clip->path.c_str(), &err, nullptr);
-                    if (!v->vorbis) return (Voice*)nullptr;
-                    v->srcRate = int(stb_vorbis_get_info(v->vorbis).sample_rate);
-                    v->sbuf.resize(4096 * 2);
-                }
+                if (!v->open()) return nullptr;
+                v->rate = double(v->clip->srcRate) / RATE * std::clamp(pitch, 0.25f, 4.0f);
                 v->gain = fade > 0.0f ? 0.0f : gain;
                 v->target = gain;
                 v->step = fadeStep(fade, gain);
@@ -632,9 +902,19 @@ void AudioManager::run() {
                 return voices_.back().get();
             };
             switch (c.type) {
-                case Command::Play:
-                    if (voices_.size() < 48) start(c.cue, c.gain, 0.0f, false);
+                case Command::Play: {
+                    // Priority: music, loops and portal clips always keep playing; when
+                    // the pool is full the oldest one-shot effect makes room.
+                    if (voices_.size() >= MAX_VOICES) {
+                        auto oldest = std::find_if(voices_.begin(), voices_.end(), [](const auto& v) {
+                            return v->bus == Bus::Sfx && !v->loop && !v->exclusive;
+                        });
+                        if (oldest == voices_.end()) break;
+                        voices_.erase(oldest);
+                    }
+                    start(c.cue, c.gain, 0.0f, false, c.pitch);
                     break;
+                }
                 case Command::Loop: {
                     bool alive = false;
                     for (auto& v : voices_)
@@ -645,17 +925,17 @@ void AudioManager::run() {
                 }
                 case Command::StopCue:
                     for (auto& v : voices_)
-                        if (v->cue == c.cue) { v->target = 0.0f; v->stopAtZero = true; v->step = fadeStep(c.fade, v->gain); }
+                        if (v->cue == c.cue) fadeOut(*v, c.fade);
                     break;
                 case Command::Music: {
                     for (auto& v : voices_)
-                        if (v->bus == Bus::Music && !v->stopAtZero) {
-                            v->target = 0.0f;
-                            v->stopAtZero = true;
-                            v->step = fadeStep(c.fade, v->gain);
-                        }
+                        if (v->bus == Bus::Music && !v->stopAtZero) fadeOut(*v, c.fade);
                     if (c.cue != Cue::None) {
                         Voice* v = start(c.cue, c.gain, c.fade, cueInfo(c.cue).loop);
+                        if (v) {
+                            const double resume = cueInfo(c.cue).resume ? resumeAt_[size_t(c.cue)] : 0.0;
+                            v->seek(resume > 0.0 ? size_t(resume) : v->clip->startFrame);
+                        }
                         if (v && c.protect) {
                             v->isProtected = true;
                             protectedPlaying_.store(1);   // visible at once, before the next mix
@@ -671,9 +951,38 @@ void AudioManager::run() {
                     dimTarget_ = c.gain;
                     dimRate_ = c.fade <= 0.0f ? 1.0f : 1.0f / (c.fade * RATE);
                     break;
+                case Command::Exclusive: {
+                    for (auto& v : voices_)
+                        if (v->exclusive && !v->stopAtZero) fadeOut(*v, 0.08f);
+                    if (Voice* v = start(c.cue, c.gain, c.fade, false)) {
+                        v->exclusive = true;
+                        v->token = c.token;
+                        exclusivePlaying_.store(c.token);
+                        exclusiveSeconds_.store(0.0f);
+                    }
+                    break;
+                }
+                case Command::StopExclusive:
+                    for (auto& v : voices_)
+                        if (v->exclusive && !v->stopAtZero) fadeOut(*v, c.fade);
+                    exclusivePlaying_.store(0);
+                    break;
+                case Command::Pause:
+                    musicPaused_ = c.gain > 0.5f;
+                    break;
+                case Command::Seek:
+                    for (auto& v : voices_)
+                        if (v->bus == Bus::Music && !v->stopAtZero)
+                            v->seek(size_t(std::max(0.0f, c.pitch) * float(v->clip->srcRate)));
+                    break;
             }
         }
-        if (voices_.empty()) { protectedPlaying_.store(0); voicesPlaying_.store(0); continue; }
+        if (voices_.empty()) {
+            protectedPlaying_.store(0);
+            voicesPlaying_.store(0);
+            exclusivePlaying_.store(0);
+            continue;
+        }
         mix(mixed.data(), FRAMES);
         for (size_t i = 0; i < output.size(); ++i) output[i] = int16_t(std::clamp(mixed[i], -1.0f, 1.0f) * 32767.0f);
         snd_pcm_sframes_t written = snd_pcm_writei(pcm, output.data(), FRAMES);
@@ -700,23 +1009,35 @@ bool writeAudioManifest(const std::string& path) {
            "Names are not case-sensitive.\n\n"
            "## Formats\n\n"
            "* **`.ogg` (Ogg Vorbis)** - recommended for music (streamed while playing, small files).\n"
-           "* **`.wav`** - recommended for sound effects and narrator lines: PCM 8/16/24/32-bit or 32-bit float, "
+           "* **`.wav`** - recommended for sound effects: PCM 8/16/24/32-bit or 32-bit float, "
            "mono or stereo, any sample rate (resampled to 44.1 kHz on load).\n"
            "* Every sound accepts either extension: `snap.wav` or `snap.ogg`. If both exist, `.ogg` is used.\n"
-           "* MP3 / M4A / AAC / FLAC are **not** supported: convert them, e.g. "
-           "`ffmpeg -i song.m4a -c:a libvorbis -q:a 5 music_ending.ogg` or `ffmpeg -i line.m4a narrator_rich_intro.wav`.\n\n"
+           "* **M4A / MP3 / AAC / FLAC** are converted automatically: every build runs `tools/convert_audio.sh`, which "
+           "writes `name.ogg` next to `name.m4a` (the original is kept and never modified). Run the script by hand "
+           "after adding a file without rebuilding. An unconverted file is reported at start-up, never silently ignored.\n"
+           "* Music and anything longer than 12 s are streamed from disk (WAV or Ogg); short effects are decoded once.\n"
+           "* **Music offset**: every music track starts at **10 s** (`startAt` in the cue table, per track; loops return "
+           "there too). A track shorter than its offset + 5 s plays from 0 s. Effects, voice lines and portal clips "
+           "always play from the start.\n"
+           "* Placeholder effects were synthesised by `tools/make_placeholder_sfx.py` (listed in `.placeholder_sfx`); "
+           "put your own file with the same name over any of them.\n\n"
            "## Missing files\n\n"
            "Nothing crashes when a file is missing: that moment is silent and the terminal lists every missing file "
            "at start-up (essential first). Run `./build/model_viewer --audio-check` to see the list without starting the game.\n\n"
            "**Essential** = the experience feels incomplete without it. **Optional** = extra polish.\n\n"
            "## Volume (while the game runs)\n\n"
            "F5 / F6 music down / up, F7 / F8 sound effects down / up, F9 mute. Start-up defaults: "
-           "`TWGW_MUSIC_VOLUME`, `TWGW_SFX_VOLUME`, `TWGW_VOICE_VOLUME` (0..1).\n\n"
-           "## About the narrator and the film soundtrack\n\n"
-           "The game never generates or imitates a voice. Narrator files must be recordings you provide "
-           "(for example clips you cut from your own copy of the film, or your own recorded lines). "
-           "Each narrator line should be short (3-8 s). The on-screen captions in the cinematics are the game's own "
-           "short descriptions, not quotes from the film. While a narrator line plays, the music is lowered automatically.\n";
+           "`TWGW_MUSIC_VOLUME`, `TWGW_SFX_VOLUME`, `TWGW_VOICE_VOLUME` (0..1). "
+           "`TWGW_AUDIO_VERBOSE=1` lists which file each sound uses and logs every sound as it plays.\n\n"
+           "## Portal clips\n\n"
+           "Each portal has its own clip. A hand on a portal plays a soft chime at once and, after 0.3 s, the clip. "
+           "Locked and COMING SOON portals play it while the hand stays and stop when it leaves; they never open. "
+           "An open portal opens when its clip has finished (its ring fills with the clip); leaving earlier stops the "
+           "clip and cancels. ENTER while a hand is on an open portal enters it at once and skips the clip. "
+           "The music is lowered while a clip plays.\n\n"
+           "## About the film clips\n\n"
+           "The game never generates or imitates a voice: the portal clips are your own recordings. "
+           "There is no narrator. While a portal clip plays, the music is lowered automatically.\n";
     std::string group;
     for (const CueInfo& i : TABLE) {
         if (group != i.group) {

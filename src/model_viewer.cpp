@@ -4,7 +4,7 @@
 // tremble, golden pulse) -> three portals emerge -> rest a hand in a portal to
 // enter a mini-game -> swipe up to return to the portals.
 // Eight portals: two playable wishes, THE FINAL TREAT (unlocked after both),
-// five COMING SOON. A short narrator cinematic precedes every game; the
+// five COMING SOON. A short cinematic precedes every game; the
 // final treat leads into the ending. All sound goes through AudioManager.
 //
 // Networking is unchanged: camera TCP 5006, H2PK hands UDP 5005 (two hands),
@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <array>
+#include <utility>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1823,7 +1824,7 @@ void drawTransitionVeil(float lo,float hi,float time,float aspect,glm::vec3 tint
 // WaitSnap -> Summon (smoke reveals the lamp, then clears) -> WaitTouch (the
 // lamp sits dark until a hand touches it; holding the touch charges it) -> Awaken (glow,
 // shake, golden pulse) -> Portals (eight portals; rest a hand in a playable one) ->
-// Cinematic (narrator intro) -> EnterGame (the portal swallows the view) ->
+// Cinematic (wish intro) -> EnterGame (the portal swallows the view) ->
 // RichRich / CutiePatpoti / FinalTreat. Completing THE FINAL TREAT -> Ending.
 // Swiping up in a game -> GoHome (rising veil) -> Portals.
 enum class Stage { WaitSnap, Summon, WaitTouch, Awaken, Portals, Cinematic, EnterGame, RichRich, CutiePatpoti, FinalTreat,
@@ -1852,10 +1853,12 @@ constexpr float TOUCH_CHARGE_SECONDS=0.7f;   // hand on the lamp this long wakes
 constexpr float AWAKEN_SECONDS=3.4f, AWAKEN_PULSE_AT=2.1f;
 constexpr float GO_HOME_COVER_SECONDS=0.45f, GO_HOME_REVEAL_SECONDS=0.6f;
 constexpr float SCENE_INTRO_SECONDS=1.8f;
-// Cinematic before a game: at least this long, longer if the narrator line is (capped).
-constexpr float CINEMATIC_MIN_SECONDS=4.2f, CINEMATIC_MAX_SECONDS=9.0f, CINEMATIC_NARRATOR_AT=0.9f;
+// Cinematic before a game (title, caption and instruction).
+constexpr float CINEMATIC_SECONDS=4.2f;
 constexpr float FINALE_DELAY_SECONDS=2.8f;   // THE FINAL TREAT complete -> ending
-constexpr float ENDING_STAMP_AT=2.2f, ENDING_BUTTONS_AT=4.5f;
+// The buttons wait a little so the stamp, the confetti and the start of the
+// ending song can be enjoyed; the song itself keeps playing after leaving.
+constexpr float ENDING_STAMP_AT=2.2f, ENDING_BUTTONS_AT=9.0f;
 constexpr float FALLBACK_PORTAL_LAMP_Y=-0.66f, FALLBACK_PORTAL_LAMP_SCALE=0.62f;
 const glm::vec3 LAMP_GLOW_COLOR(1.0f,0.68f,0.26f);
 
@@ -1899,7 +1902,10 @@ struct AutoplayBot {
     float stepTime=0.0f;
     bool wrongRuneDone=false, wrongMoneyDone=false, pushDone=false;
     int richStep=0; float pushStartY=0.0f;
-    int pokeStep=0;   // 0 touch a COMING SOON portal, 1 touch the locked one, 2 play
+    // 0 touch a COMING SOON portal, 1 touch the locked one, 2 hover RICH RICH and
+    // leave before its clip ends (must cancel), 3 rest away from it, 4 play.
+    int pokeStep=0; float pokeTime=0.0f;
+    bool pressEnter=false;   // ENTER stand-in: skip a portal clip
     glm::vec2 palmOffset{0.0f}, pinchOffset{0.0f}, indexOffset{0.0f};
     static constexpr float HAND_SIZE=0.11f;
 
@@ -1951,6 +1957,8 @@ struct AutoplayBot {
                     int target=-1;
                     if(pokeStep==0) target=int(PortalId::SoWhat);          // a COMING SOON portal must not open
                     else if(pokeStep==1) target=int(PortalId::FinalTreat); // nor the locked one
+                    else if(pokeStep==2) target=int(PortalId::RichRich);   // hover, then leave early
+                    else if(pokeStep==3) target=-1;
                     else if(!portals.portal(0).completed) target=0;
                     else if(!portals.portal(1).completed) target=1;
                     else if(!portals.portal(2).completed&&portals.portal(2).playable()) target=2;
@@ -1959,6 +1967,19 @@ struct AutoplayBot {
                     if(pokeStep<2&&portals.portal(target).touchTime>1.6f){
                         std::cout<<"[autoplay] "<<portals.portal(target).title<<" was touched and did NOT open (ok)\n";
                         ++pokeStep;
+                    }
+                    if(pokeStep==2&&portals.portal(target).hovered&&(pokeTime+=dt)>2.5f){
+                        std::cout<<"[autoplay] leaving RICH RICH before its clip ends (must cancel)\n";
+                        ++pokeStep; pokeTime=0.0f;
+                    }
+                    if(pokeStep==3&&(pokeTime+=dt)>1.2f){
+                        std::cout<<"[autoplay] RICH RICH "<<(portals.selected()<0?"did NOT open (ok)":"OPENED (wrong)")<<"\n";
+                        ++pokeStep; pokeTime=0.0f;
+                    }
+                    // The first wish waits for its clip to finish; later ones press ENTER to skip it.
+                    if(pokeStep>=4&&target>=0&&portalVisits>0&&portals.portal(target).hovered&&(pokeTime+=dt)>2.0f){
+                        pressEnter=true; pokeTime=0.0f;
+                        std::cout<<"[autoplay] ENTER on "<<portals.portal(target).title<<"\n";
                     }
                     if(target<0&&portals.portal(2).completed&&!finished){
                         finished=true; std::cout<<"[autoplay] all three wishes completed and back at the portals; run complete\n";
@@ -2153,23 +2174,19 @@ void saveProgress(const char* path,const Progress& p){
 
 // ========================================================== cinematics ===
 // Captions in the cinematic before each playable wish. They are the game's own
-// short descriptions, not quotes from the film; the narrator file (if provided)
+// short descriptions, not quotes from the film.
 // plays alongside them.
-struct WishStory { const char* kicker; const char* tagline; const char* instruction; Cue narrator; Cue music; };
+struct WishStory { const char* kicker; const char* tagline; const char* instruction; Cue music; };
 const WishStory& wishStory(int portal){
     static const WishStory STORIES[3]={
         {"WISH ONE","Beheeg wants money. Lots and lots of money.",
-         "Fist pulls the money  \xE2\x80\xA2  Open hand pushes it",Cue::NarratorRichIntro,Cue::MusicRich},
+         "Fist pulls the money  \xE2\x80\xA2  Open hand pushes it",Cue::MusicRich},
         {"WISH TWO","Beheeg wants to win her heart.",
-         "Touch the pink hearts  \xE2\x80\xA2  Avoid the broken ones",Cue::NarratorCutieIntro,Cue::MusicCutie},
+         "Touch the pink hearts  \xE2\x80\xA2  Avoid the broken ones",Cue::MusicCutie},
         {"THE LAST WISH","This time Beheeg helps Mared with his certificate.",
-         "Pinch a seal  \xE2\x80\xA2  Place it in its numbered circle",Cue::NarratorTreatIntro,Cue::MusicFinalTreat},
+         "Pinch a seal  \xE2\x80\xA2  Place it in its numbered circle",Cue::MusicFinalTreat},
     };
     return STORIES[std::clamp(portal,0,2)];
-}
-float cinematicLength(const AudioManager& audio,int portal){
-    const float voice=audio.duration(wishStory(portal).narrator);
-    return std::clamp(CINEMATIC_NARRATOR_AT+voice+0.8f,CINEMATIC_MIN_SECONDS,CINEMATIC_MAX_SECONDS);
 }
 void letterbox(Ui& ui,float amount){
     if(amount<=0.0f) return;
@@ -2452,9 +2469,28 @@ int main(int argc,char** argv){
     bool returnWithCompletion=false, pendingCompleteSound=false, restartAfterHome=false;
     float finaleTimer=-1.0f;
     // Cinematic, ending and sound bookkeeping.
-    float cinematicSeconds=CINEMATIC_MIN_SECONDS, endingClock=0.0f, dimSent=1.0f;
-    bool cinematicVoiced=false, endingVoiced=false, endingStamped=false, ambienceOn=false;
+    float endingClock=0.0f, dimSent=1.0f;
+    bool endingStamped=false, ambienceOn=false;
     bool materializePlayed=false, shakePlayed=false, wasTouching=false;
+    bool lampHumOn=false, lampRubOn=false, endingConfetti=false;
+    // Portal clips: the portal under a hand plays its own clip on the exclusive
+    // audio channel. Locked / coming-soon portals play it while hovered; a
+    // playable one opens when its clip has finished (ENTER skips the wait).
+    struct PortalClipState {
+        int portal=-1;          // the portal being hovered
+        float hoverFor=0.0f;    // seconds on it (a short debounce avoids triggers from a passing hand)
+        bool started=false;
+        uint32_t token=0;       // exclusive-channel token, 0 = no clip (missing / no audio output)
+        float fallback=0.0f;    // without a clip: plain dwell timer
+        void reset(){ *this=PortalClipState{}; }
+    } clipHover;
+    // The chime answers a hand at once; the clip waits a moment so a hand
+    // passing over a portal on its way elsewhere does not start it.
+    constexpr float PORTAL_CLIP_DEBOUNCE=0.3f;
+    bool portalMusicLogged=false;
+    // A different hover tone per portal (semitones), so each one sounds like itself.
+    constexpr std::array<int,PortalManager::COUNT> PORTAL_HOVER_SEMITONES{0,4,7,-3,-5,2,9,-7};
+    portals.setExternalDwell(true);
     DwellButton endPortals, endRestart;
     endPortals.center={0.38f,0.865f}; endRestart.center={0.62f,0.865f};
     for(DwellButton* b:{&endPortals,&endRestart}){ b->radius=0.055f; b->dwellSeconds=1.0f; }
@@ -2490,12 +2526,12 @@ int main(int argc,char** argv){
                 std::cout<<"[progress] THE FINAL TREAT completed: the ending follows\n";
                 progress.treat=true; saveProgress(progressPath,progress); finaleTimer=FINALE_DELAY_SECONDS; break;
             case GameEvent::PortalsEmerge: audio.play(Cue::PortalsEmerge); break;
-            case GameEvent::PortalHover: audio.play(Cue::PortalHover); break;
+            case GameEvent::PortalHover: break;   // the hover chime and clip are played by the portal clip logic below
             case GameEvent::PortalLockedTouch: audio.play(Cue::PortalLocked); std::cout<<"[portals] THE FINAL TREAT is locked\n"; break;
             case GameEvent::PortalComingSoonTouch: audio.play(Cue::PortalComingSoon); std::cout<<"[portals] coming soon\n"; break;
             case GameEvent::PortalSelected: audio.play(Cue::PortalSelect); break;
             case GameEvent::PortalUnlocked:
-                audio.play(Cue::PortalUnlock); audio.narrate(Cue::NarratorTreatUnlocked);
+                audio.play(Cue::PortalUnlock);
                 std::cout<<"[progress] THE FINAL TREAT is unlocked\n"; break;
         }
     };
@@ -2508,6 +2544,9 @@ int main(int argc,char** argv){
         std::cout<<"[stage] "<<stageName(next)<<"\n"<<std::flush;
         const Stage previous=stage;
         stage=next; stageStart=at;
+        // A portal clip never outlives the portal screen (ENTER, a number key or
+        // the clip's own end all lead out of it).
+        if(previous==Stage::Portals&&next!=Stage::Portals){ audio.stopExclusive(0.15f); clipHover.reset(); }
         for(auto& p:snapPinched) p=false;
         for(auto& s:swipes) s.reset();
         if(next==Stage::WaitSnap){
@@ -2516,23 +2555,24 @@ int main(int argc,char** argv){
         }
         if(next==Stage::Summon){
             lampPos=glm::vec3(0.0f); lampScale=0.92f; lampHide=1.0f; lampGlow=0.0f; emitCarry=0.0f;
-            audio.play(Cue::SmokeAppear); audio.narrate(Cue::NarratorSummon); materializePlayed=false;
+            audio.play(Cue::SmokeAppear); materializePlayed=false;
         }
         if(next==Stage::WaitTouch){ touchCharge=0.0f; lampHide=0.0f; lampGlow=0.0f; wasTouching=false; }
         if(next==Stage::Awaken){ awakenPulseDone=false; shakePlayed=false; }
         if(next==Stage::Portals) applyProgress();
         if(next==Stage::Portals&&previous!=Stage::GoHome) portals.begin(lampUv,aspect,false);
         if(next==Stage::Cinematic){
-            cinematicSeconds=cinematicLength(audio,enteringPortal); cinematicVoiced=false; audio.play(Cue::TransitionWhoosh);
+            audio.play(Cue::TransitionWhoosh);
         }
         if(next==Stage::EnterGame) audio.play(Cue::PortalEnter);
         if(next==Stage::RichRich){ particles.clear(); rich.reset(aspect); }
         if(next==Stage::CutiePatpoti){ particles.clear(); cutie.reset(aspect); }
         if(next==Stage::FinalTreat){ particles.clear(); treat.reset(aspect); finaleTimer=-1.0f; }
         if(next==Stage::Ending){
-            particles.clear(); finaleTimer=-1.0f; endingClock=0.0f; endingVoiced=endingStamped=false;
+            particles.clear(); finaleTimer=-1.0f; endingClock=0.0f; endingStamped=false;
             endPortals.reset(); endRestart.reset(); endPortalsHover=endRestartHover=false;
             audio.play(Cue::FinalCinematic);
+            endingConfetti=false;
         }
     };
     // Development shortcuts: TWGW_START=awaken|portals|unlock|rich|cutie|treat|ending jumps ahead
@@ -2623,7 +2663,7 @@ int main(int argc,char** argv){
         Hand h[2]; { std::lock_guard<std::mutex> lock(handMutex); h[0]=hands[0]; h[1]=hands[1]; }
         const int64_t handSeen=lastHandDataMs.load();
         if(handSeen==0 || networkNowMs()-handSeen>250){ h[0]=Hand{}; h[1]=Hand{}; }
-        if(bot.enabled) bot.update(dt,stage,aspect,lampUv,portals,rich,cutie,treat,endPortals,h);
+        if(bot.enabled) bot.update(dt,stage,aspect,lampUv,portals,rich,cutie,treat,std::getenv("TWGW_AUTOPLAY_RESTART")?endRestart:endPortals,h);
         const Hand rawHands[2]={h[0],h[1]};   // unfiltered, for the fast snap gesture
         for(int i=0;i<2;++i) if(h[i].present){
             const float missingFor=handCursors[i].initialized
@@ -3029,6 +3069,56 @@ int main(int argc,char** argv){
             int picked=portals.update(dt,handStates.data(),2,aspect,time,particles);
             for(int k=0;k<PortalManager::COUNT;++k)
                 if(keyEdge(GLFW_KEY_1+k)&&portals.ready()){ portals.forceSelect(k); if(portals.selected()==k) picked=k; }
+            // ---- Portal clips: hover plays the portal's own clip --------------
+            const int hov=portals.ready()&&portals.selected()<0&&picked<0?portals.hovered():-1;
+            if(hov!=clipHover.portal){
+                if(clipHover.started){
+                    audio.stopExclusive(0.12f);
+                    if(!audio.exclusiveFinished(clipHover.token))
+                        std::cout<<"[portal audio] "<<portals.portal(clipHover.portal).title<<": hand left, clip stopped"
+                                 <<(portals.portal(clipHover.portal).playable()?" and entry cancelled":"")<<"\n";
+                }
+                clipHover.reset();
+                clipHover.portal=hov;
+            }
+            if(hov>=0){
+                const Portal& hp=portals.portal(hov);
+                if(clipHover.hoverFor==0.0f) audio.play(Cue::PortalHover,1.0f,std::pow(2.0f,PORTAL_HOVER_SEMITONES[hov]/12.0f));
+                clipHover.hoverFor+=dt;
+                if(!clipHover.started&&clipHover.hoverFor>=PORTAL_CLIP_DEBOUNCE){
+                    clipHover.started=true;
+                    clipHover.token=audio.playExclusive(portalClip(hov));
+                    std::cout<<"[portal audio] "<<hp.title<<" ("<<(hp.playable()?"open":"locked")<<"): "
+                             <<(clipHover.token?std::string("playing ")+cueInfo(portalClip(hov)).name
+                                                :std::string("no clip, plain dwell"))<<"\n";
+                }
+                if(clipHover.started&&hp.playable()){
+                    float progress=0.0f; bool done=false;
+                    if(clipHover.token){
+                        const float length=std::max(audio.duration(portalClip(hov)),0.1f);
+                        progress=std::min(1.0f,audio.exclusiveElapsed(clipHover.token)/length);
+                        done=audio.exclusiveFinished(clipHover.token);
+                    }else{
+                        clipHover.fallback+=dt;
+                        progress=clipHover.fallback/PortalManager::DWELL_SECONDS;
+                        done=progress>=1.0f;
+                    }
+                    portals.setProgress(hov,progress);
+                    if(done&&portals.confirm(hov,aspect,particles)){
+                        picked=hov;
+                        std::cout<<"[portal audio] "<<hp.title<<": clip finished, entering\n";
+                    }
+                }
+                // ENTER (or the autoplay bot) enters the hovered portal now and skips its clip.
+                const bool enterKey=keyEdge(GLFW_KEY_ENTER)||std::exchange(bot.pressEnter,false);
+                if(enterKey&&picked<0){
+                    if(hp.playable()&&portals.confirm(hov,aspect,particles)){
+                        audio.stopExclusive(0.08f);
+                        picked=hov;
+                        std::cout<<"[portal audio] "<<hp.title<<": ENTER, clip skipped, entering\n";
+                    }else if(!hp.playable()) audio.play(hp.state==PortalState::ComingSoon?Cue::PortalComingSoon:Cue::PortalLocked);
+                }
+            }else{ keyEdge(GLFW_KEY_ENTER); bot.pressEnter=false; }
             // Both first wishes done: THE FINAL TREAT breaks its seal, once.
             if(progress.rich&&progress.cutie&&!progress.unlockShown&&portals.ready()&&stageTime>0.5f&&portals.selected()<0){
                 portals.startUnlock(PortalId::FinalTreat);
@@ -3036,6 +3126,12 @@ int main(int argc,char** argv){
                 std::cout<<"[progress] both wishes completed: unlocking THE FINAL TREAT\n";
             }
             if(pendingCompleteSound&&stageTime>0.9f){ pendingCompleteSound=false; audio.play(Cue::GameComplete); }
+            if(secondsSince(stageStart)<0.5f) portalMusicLogged=false;
+            else if(!portalMusicLogged){
+                portalMusicLogged=true;
+                std::cout<<"[audio] portal screen: "<<cueInfo(audio.music()==Cue::None?Cue::MusicPortalWorld:audio.music()).name
+                         <<(audio.musicProtected()?" (protected, still playing)":"")<<" at "<<audio.musicPosition()<<" s\n";
+            }
             if(picked>=0){
                 enteringPortal=picked;
                 std::cout<<"Portal chosen: "<<portals.portal(picked).title<<"\n";
@@ -3043,10 +3139,7 @@ int main(int argc,char** argv){
             }
         }else if(stage==Stage::Cinematic){
             portals.update(dt,handStates.data(),0,aspect,time,particles);   // others fade out; no hands
-            if(!cinematicVoiced&&stageTime>=CINEMATIC_NARRATOR_AT){
-                cinematicVoiced=true; audio.narrate(wishStory(enteringPortal).narrator);
-            }
-            if(stageTime>=cinematicSeconds) enterStage(Stage::EnterGame,now,aspect);
+            if(stageTime>=CINEMATIC_SECONDS) enterStage(Stage::EnterGame,now,aspect);
         }else if(stage==Stage::EnterGame){
             portals.update(dt,handStates.data(),0,aspect,time,particles);
             if(secondsSince(stageStart)>=PortalManager::ZOOM_SECONDS)
@@ -3075,9 +3168,12 @@ int main(int argc,char** argv){
         }
         // ---- The ending -------------------------------------------------------
         if(stage==Stage::Ending){
-            endingClock=stageTime;
-            if(!endingVoiced&&stageTime>=0.8f){ endingVoiced=true; audio.narrate(Cue::NarratorEnding); }
-            if(!endingStamped&&stageTime>=ENDING_STAMP_AT){
+            // Its own clock: on the frame the ending begins, stageTime still holds the
+            // previous stage's time (that fired the stamp and confetti on frame 0).
+            const float endingTime=secondsSince(stageStart);
+            endingClock=endingTime;
+            if(!endingConfetti&&endingTime>=0.4f){ endingConfetti=true; audio.play(Cue::Confetti); }
+            if(!endingStamped&&endingTime>=ENDING_STAMP_AT){
                 endingStamped=true; audio.play(Cue::CertificateStamp);
                 const glm::vec2 at(0.5f+150.0f*float(fbH)/720.0f/float(std::max(fbW,1)),0.43f+78.0f/720.0f);   // the stamp
                 for(int k=0;k<60;++k){
@@ -3088,7 +3184,7 @@ int main(int argc,char** argv){
                     p->kind=k%2?ParticleKind::Spark:ParticleKind::Glow; p->color={1.0f,0.75f,0.35f,1.0f}; p->fadeIn=0.02f;
                 }
             }
-            sparkCarry+=dt*(stageTime<7.0f?30.0f:10.0f);
+            sparkCarry+=dt*(endingTime<7.0f?30.0f:10.0f);
             while(sparkCarry>=1.0f){   // gold confetti and a few hearts drifting down
                 sparkCarry-=1.0f;
                 Particle* p=particles.emit(); if(!p) break;
@@ -3102,7 +3198,7 @@ int main(int argc,char** argv){
                 p->color=r<0.15f?glm::vec4(1.0f,0.45f,0.65f,0.9f):glm::vec4(1.0f,0.80f+0.15f*particles.random01(),0.40f,0.9f);
                 p->fadeIn=0.05f;
             }
-            const bool enabled=stageTime>=ENDING_BUTTONS_AT;
+            const bool enabled=endingTime>=ENDING_BUTTONS_AT;
             const bool toPortals=endPortals.update(dt,handStates.data(),2,aspect,enabled)||(enabled&&keyEdge(GLFW_KEY_H));
             const bool restart=endRestart.update(dt,handStates.data(),2,aspect,enabled)||(enabled&&keyEdge(GLFW_KEY_R));
             if(enabled&&endPortals.hovered&&!endPortalsHover) audio.play(Cue::UiHover);
@@ -3111,6 +3207,9 @@ int main(int argc,char** argv){
             if(toPortals||restart){
                 audio.play(Cue::UiConfirm); audio.play(Cue::GameExit);
                 if(restart){
+                    // Restarting is the player's explicit choice: the ending song fades
+                    // out (the opening screen listens for a snap on the microphone).
+                    audio.releaseProtected(Cue::None,2.0f);
                     progress=Progress{}; saveProgress(progressPath,progress); applyProgress();
                     std::cout<<"[ending] restart: the story begins again\n";
                 }else std::cout<<"[ending] back to the portals\n";
@@ -3161,8 +3260,10 @@ int main(int argc,char** argv){
             const Stage musicStage=stage==Stage::GoHome?(restartAfterHome?Stage::WaitSnap:Stage::Portals):stage;
             Cue want=Cue::None;
             switch(musicStage){
-                case Stage::Awaken: case Stage::Portals: case Stage::Cinematic: want=Cue::MusicPortalWorld; break;
-                case Stage::EnterGame: want=wishStory(enteringPortal).music; break;
+                // The portal world keeps its track through the clip, the cinematic and
+                // the zoom; each game's own track starts when the game itself begins.
+                case Stage::Awaken: case Stage::Portals: case Stage::Cinematic: case Stage::EnterGame:
+                    want=Cue::MusicPortalWorld; break;
                 case Stage::RichRich: want=Cue::MusicRich; break;
                 case Stage::CutiePatpoti: want=Cue::MusicCutie; break;
                 case Stage::FinalTreat: want=Cue::MusicFinalTreat; break;
@@ -3171,9 +3272,21 @@ int main(int argc,char** argv){
             }
             // The ending song is protected: later requests wait until it ends.
             if(want==Cue::MusicEnding) audio.setMusic(want,2.5f,true);
-            else audio.setMusic(want,musicStage==Stage::EnterGame?1.0f:1.6f);
+            else audio.setMusic(want,1.4f);
             const float dim=stage==Stage::Cinematic?0.45f:1.0f;
             if(dim!=dimSent){ dimSent=dim; audio.setMusicDim(dim,0.6f); }
+            // The lamp hums softly while it is on screen; rubbing / resting a hand on it adds friction.
+            const bool wantHum=(stage==Stage::Summon&&materializePlayed)||stage==Stage::WaitTouch||stage==Stage::Awaken||
+                               stage==Stage::Portals;
+            if(wantHum!=lampHumOn){
+                lampHumOn=wantHum;
+                if(lampHumOn) audio.startLoop(Cue::LampHum,1.5f); else audio.stopLoop(Cue::LampHum,0.8f);
+            }
+            const bool wantRub=stage==Stage::WaitTouch&&lampTouched;
+            if(wantRub!=lampRubOn){
+                lampRubOn=wantRub;
+                if(lampRubOn) audio.startLoop(Cue::LampRub,0.12f); else audio.stopLoop(Cue::LampRub,0.25f);
+            }
             const bool wantAmbience=stage==Stage::CutiePatpoti||(stage==Stage::GoHome&&homeFrom==Stage::CutiePatpoti);
             if(wantAmbience!=ambienceOn){
                 ambienceOn=wantAmbience;
@@ -3456,7 +3569,7 @@ int main(int argc,char** argv){
             }
             if(stage==Stage::Cinematic){
                 portals.renderFocus(ui,time,stageTime,smooth01(0.15f,1.2f,stageTime));
-                drawCinematic(ui,stageTime,cinematicSeconds,portals.portal(enteringPortal),enteringPortal,time);
+                drawCinematic(ui,stageTime,CINEMATIC_SECONDS,portals.portal(enteringPortal),enteringPortal,time);
             }
             if(stage==Stage::EnterGame) portals.renderZoom(ui,aspect,time,secondsSince(stageStart));
             if(stage==Stage::Portals)   // hand cursors

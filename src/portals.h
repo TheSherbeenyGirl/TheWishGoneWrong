@@ -86,6 +86,15 @@ public:
     // Keyboard stand-in for testing.
     void forceSelect(int i);
 
+    // Audio-driven selection: when on, a playable portal is no longer chosen
+    // by resting for DWELL_SECONDS. The caller drives its ring with
+    // setProgress() (e.g. how far the portal's clip has played) and chooses it
+    // with confirm(). Leaving the portal resets its progress at once.
+    void setExternalDwell(bool on) { externalDwell_ = on; }
+    void setProgress(int i, float progress);
+    // Chooses a playable portal now (with the confirmation burst); false if it can't be.
+    bool confirm(int i, float aspect, ParticleSystem& ps);
+
 private:
     void drawPortal(Ui& ui, const Portal& p, glm::vec2 centerPx, float radiusPx, float time, float flash, float alpha);
     void layout(float aspect);
@@ -94,6 +103,8 @@ private:
     glm::vec2 lampUv_{0.5f};
     float elapsed_ = 0.0f, emergeEnd_ = 1.6f, emergeDuration_ = 1.1f, stagger_ = 0.1f;
     int selected_ = -1;
+    bool externalDwell_ = false;
+    void selectWithBurst(int i, float aspect, ParticleSystem& ps);
     float selectedAt_ = 0.0f;
     float emitAccumulator_ = 0.0f;
     std::string hint1_, hint2_;

@@ -43,6 +43,16 @@ target_link_libraries(model_viewer PRIVATE
     ALSA::ALSA
 )
 
+# Audio the game cannot decode directly (M4A / MP3 / FLAC) is converted to
+# Ogg Vorbis next to the original on every build (only when the source is
+# newer; originals are never touched). Needs ffmpeg with libvorbis at build
+# time only; without it the build still succeeds and the game reports the
+# unconverted files at start-up. See tools/convert_audio.sh.
+add_custom_target(convert_audio ALL
+    COMMAND sh ${PROJECT_SOURCE_DIR}/tools/convert_audio.sh ${PROJECT_SOURCE_DIR}/assets/audio
+    COMMENT "Converting M4A/MP3/FLAC audio to Ogg Vorbis (originals kept)"
+    VERBATIM)
+
 # Gesture logic tests (no window or GPU needed): ctest, or ./gesture_tests
 add_executable(gesture_tests tests/gesture_tests.cpp src/gestures.cpp)
 target_include_directories(gesture_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
