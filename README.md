@@ -9,7 +9,7 @@ The project turns the movie's magical and humorous atmosphere into a collection 
 ## 🎬 Gameplay Video
 
 <!-- Put the video link between the parentheses below, e.g. (https://youtu.be/...) -->
-[▶ Watch the gameplay video]()
+[▶ Watch the gameplay video](https://drive.google.com/drive/folders/1CCag3oS3OMMoxeNolV6A-ihuZGHG52am?usp=sharing)
 
 ---
 
